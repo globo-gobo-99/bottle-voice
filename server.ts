@@ -223,7 +223,7 @@ async function callEchoSpeak(args: {
 
 function admitBotOrPerson(principal: PiRoamPrincipal) {
 	if (principal.kind === "person") return allow({ role: "person" });
-	if (principal.kind === "session") return allow({ role: "session" });
+	if (principal.kind === "worker") return allow({ role: "worker" });
 	return NOT_ALLOWED;
 }
 
