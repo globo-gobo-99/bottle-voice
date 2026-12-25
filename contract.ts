@@ -20,8 +20,17 @@ export const EchoVoice = voicePlugin.remote("service", {
 	admission: obj({ person: PersonId }),
 	state: { ok: bool() },
 	methods: {
-		/** Lists configured speaker profiles from `~/.config/bench-buddy/voices.json` (if present). */
-		listSpeakers: method(obj({}), obj({ defaultSpeaker: str(), speakers: arr(SpeakerInfo) })),
+		/** Lists configured speaker profiles & UI options from `~/.config/bottle/voices.json` (if present). */
+		listSpeakers: method(
+			obj({}),
+			obj({
+				defaultSpeaker: str(),
+				speakers: arr(SpeakerInfo),
+				defaultView: opt(str()),
+				modules: opt(arr(str())),
+				pinEnabled: opt(bool()),
+			}),
+		),
 		/** Transcribes a base64-encoded audio clip via voice-bridge `/v2/voice/stt` (`send=false`). */
 		stt: method(obj({ audioBase64: str(), mimeType: str() }), obj({ text: str() })),
 		/** Synthesizes speech via voice-bridge `/v2/voice/speak` with optional speaker/voice override & break_in. */

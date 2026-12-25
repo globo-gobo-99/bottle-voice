@@ -26,6 +26,9 @@ type VoiceConfig = {
 	readonly tokensPath?: string;
 	readonly defaultSpeaker: string;
 	readonly speakers: Record<string, SpeakerProfile>;
+	readonly defaultView: "auto" | "radio" | "chat";
+	readonly modules: readonly string[];
+	readonly pinEnabled: boolean;
 };
 
 function profilesPath(): string {
@@ -43,6 +46,9 @@ function loadVoiceConfig(): VoiceConfig {
 			speakers: {
 				default: { id: "default", label: "Default" },
 			},
+			defaultView: "auto",
+			modules: [],
+			pinEnabled: false,
 		};
 	}
 	try {
@@ -50,6 +56,10 @@ function loadVoiceConfig(): VoiceConfig {
 			bridgeUrl?: string;
 			tokensPath?: string;
 			defaultSpeaker?: string;
+			defaultView?: string;
+			modules?: unknown;
+			pinEnabled?: boolean;
+			pin_enabled?: boolean;
 			speakers?: Record<string, { label?: string; voiceId?: string; voice_id?: string; pack?: string }>;
 		};
 		const speakers: Record<string, SpeakerProfile> = {};
@@ -71,11 +81,20 @@ function loadVoiceConfig(): VoiceConfig {
 		}
 		const requestedDefault = (raw.defaultSpeaker ?? "").trim().toLowerCase();
 		const defaultSpeaker = requestedDefault && speakers[requestedDefault] ? requestedDefault : (keys[0] ?? "default");
+		const viewRaw = (raw.defaultView ?? "").trim().toLowerCase();
+		const defaultView: "auto" | "radio" | "chat" = viewRaw === "radio" || viewRaw === "chat" ? viewRaw : "auto";
+		const modules = Array.isArray(raw.modules)
+			? raw.modules.map((m) => String(m ?? "").trim()).filter((m) => m.length > 0 && m.length <= 48)
+			: [];
+		const pinEnabled = Boolean(raw.pinEnabled ?? raw.pin_enabled ?? false);
 		return {
 			...(raw.bridgeUrl?.trim() ? { bridgeUrl: raw.bridgeUrl.trim() } : {}),
 			...(raw.tokensPath?.trim() ? { tokensPath: raw.tokensPath.trim() } : {}),
 			defaultSpeaker,
 			speakers,
+			defaultView,
+			modules,
+			pinEnabled,
 		};
 	} catch {
 		return {
@@ -83,6 +102,9 @@ function loadVoiceConfig(): VoiceConfig {
 			speakers: {
 				default: { id: "default", label: "Default" },
 			},
+			defaultView: "auto",
+			modules: [],
+			pinEnabled: false,
 		};
 	}
 }
@@ -219,6 +241,9 @@ export default defineFacet((host) => {
 						label: s.label,
 						...(s.pack ? { pack: s.pack } : {}),
 					})),
+					defaultView: cfg.defaultView,
+					modules: [...cfg.modules],
+					pinEnabled: cfg.pinEnabled,
 				};
 			},
 

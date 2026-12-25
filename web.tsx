@@ -11,9 +11,11 @@ import {
 	type ComposerButtonProps,
 	composerPart,
 	SessionParts,
+	sidePart,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useEffect, useRef, useState } from "react";
 import { EchoVoice } from "./contract.ts";
+import { VoiceRemotePane } from "./contract.web.ts";
 import { voicePlugin } from "./plugin.ts";
 
 // --- Shared multi-speaker FIFO audio queue & barge-in interruption state (per browser tab) ---
@@ -35,6 +37,11 @@ const SPEAKER_STORAGE_KEY = "bottle.voice.selectedSpeaker";
 let currentAudio: HTMLAudioElement | null = null;
 let currentKey: string | null = null;
 let currentSpeakerLabel: string | null = null;
+let currentCaption = "";
+let currentPaused = false;
+let currentTimeSec = 0;
+let currentDurationSec = 0;
+let lastPlayedItem: QueueItem | null = null;
 let autoSpeakEnabled = false;
 let selectedSpeakerId: string | null = readSavedSpeaker();
 let clearCaptionFn: (() => void) | null = null;
@@ -101,10 +108,48 @@ function useVoiceState() {
 	return {
 		playingKey: currentKey,
 		playingSpeaker: currentSpeakerLabel,
+		caption: currentCaption,
+		isPaused: currentPaused,
+		currentTime: currentTimeSec,
+		duration: currentDurationSec,
+		hasLastClip: lastPlayedItem !== null,
 		queuedCount: playbackQueue.length,
 		autoSpeak: autoSpeakEnabled,
 		selectedSpeaker: selectedSpeakerId,
 	};
+}
+
+function togglePlayPause() {
+	if (!currentAudio) {
+		if (lastPlayedItem) startQueueItem(lastPlayedItem);
+		return;
+	}
+	if (currentAudio.paused) {
+		currentPaused = false;
+		void currentAudio.play().catch(() => {});
+	} else {
+		currentAudio.pause();
+		currentPaused = true;
+	}
+	notify();
+}
+
+function seekBy(deltaSec: number) {
+	if (!currentAudio) return;
+	const dur = Number.isFinite(currentAudio.duration) && currentAudio.duration > 0 ? currentAudio.duration : 0;
+	const next = Math.max(0, currentAudio.currentTime + deltaSec);
+	currentAudio.currentTime = dur > 0 ? Math.min(dur - 0.1, next) : next;
+	currentTimeSec = currentAudio.currentTime;
+	notify();
+}
+
+function replayLast(): boolean {
+	if (lastPlayedItem) {
+		stopPlayback(false);
+		startQueueItem(lastPlayedItem);
+		return true;
+	}
+	return false;
 }
 
 /** Immediate barge-in stop: kills active audio, flushes queued speakers, and clears BenchBuddy caption. */
@@ -119,6 +164,10 @@ function stopPlayback(flushQueue = true) {
 	}
 	currentKey = null;
 	currentSpeakerLabel = null;
+	currentCaption = "";
+	currentPaused = false;
+	currentTimeSec = 0;
+	currentDurationSec = 0;
 	if (clearCaptionFn) {
 		const fn = clearCaptionFn;
 		clearCaptionFn = null;
@@ -130,11 +179,16 @@ function stopPlayback(flushQueue = true) {
 function startQueueItem(item: QueueItem) {
 	const chunks = splitCaptionChunks(item.captionText);
 	let lastIdx = -1;
+	lastPlayedItem = item;
 	clearCaptionFn = () => item.onCaption(null, item.speakerLabel, item.pack);
 	const audio = new Audio(`data:${item.mimeType};base64,${item.audioBase64}`);
 	currentAudio = audio;
 	currentKey = item.key;
 	currentSpeakerLabel = item.speakerLabel;
+	currentPaused = false;
+	currentTimeSec = 0;
+	currentDurationSec = 0;
+	currentCaption = chunks[0] ?? item.captionText.slice(0, 78);
 	notify();
 
 	if (chunks.length > 0) {
@@ -142,20 +196,29 @@ function startQueueItem(item: QueueItem) {
 		item.onCaption(chunks[0]!, item.speakerLabel, item.pack);
 	}
 	audio.ontimeupdate = () => {
-		if (currentAudio !== audio || chunks.length === 0) return;
+		if (currentAudio !== audio) return;
 		const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
-		if (dur <= 0) return;
-		const idx = Math.min(chunks.length - 1, Math.floor((audio.currentTime / dur) * chunks.length));
-		if (idx !== lastIdx) {
-			lastIdx = idx;
-			item.onCaption(chunks[idx]!, item.speakerLabel, item.pack);
+		currentTimeSec = audio.currentTime;
+		currentDurationSec = dur;
+		if (chunks.length > 0 && dur > 0) {
+			const idx = Math.min(chunks.length - 1, Math.floor((audio.currentTime / dur) * chunks.length));
+			if (idx !== lastIdx) {
+				lastIdx = idx;
+				currentCaption = chunks[idx]!;
+				item.onCaption(chunks[idx]!, item.speakerLabel, item.pack);
+			}
 		}
+		notify();
 	};
 	const finish = () => {
 		if (currentAudio !== audio) return;
 		currentAudio = null;
 		currentKey = null;
 		currentSpeakerLabel = null;
+		currentCaption = "";
+		currentPaused = false;
+		currentTimeSec = 0;
+		currentDurationSec = 0;
 		const next = playbackQueue.shift();
 		if (next) {
 			startQueueItem(next);
@@ -216,6 +279,12 @@ export default defineFacet((_host, self) => {
 			part: voicePlugin.id("auto-speak"),
 			component: VoiceHeaderControls,
 		},
+		sidePart({
+			token: VoiceRemotePane,
+			title: "Voice Remote",
+			icon: () => <span aria-hidden="true">🎙️</span>,
+			component: VoiceRemotePanel,
+		}),
 	]);
 });
 
@@ -446,6 +515,327 @@ function VoiceAnswerFoot(props: AnswerFootProps) {
 			>
 				{isPlaying ? "⏹" : !voice ? `🔊(${hold.kind})` : "🔊"}
 			</Button>
+		</div>
+	);
+}
+
+// --- Responsive Radio / Chat Voice Remote Side Pane (config-driven, character-agnostic) ---
+
+function formatClock(sec: number): string {
+	const s = Math.max(0, Math.floor(sec));
+	const m = Math.floor(s / 60);
+	const r = s % 60;
+	return `${m}:${r < 10 ? "0" : ""}${r}`;
+}
+
+function VoiceRemotePanel() {
+	const hold = useHeld(EchoVoice, EMPTY_PARAMS, NO_READ);
+	const voice = hold.kind === "ready" ? hold.held.plain : undefined;
+	const action = useAction();
+	const captionAction = useAction();
+	const vs = useVoiceState();
+
+	const [speakers, setSpeakers] = useState<readonly SpeakerOption[]>([]);
+	const [defaultSpeaker, setDefaultSpeaker] = useState<string>("default");
+	const [modules, setModules] = useState<readonly string[]>([]);
+	const [pinEnabled, setPinEnabled] = useState<boolean>(false);
+	const [viewMode, setViewMode] = useState<"radio" | "chat">(() =>
+		typeof window !== "undefined" && window.innerWidth < 640 ? "radio" : "chat",
+	);
+	const [recording, setRecording] = useState(false);
+	const [transcriptText, setTranscriptText] = useState("");
+	const [draftSpeak, setDraftSpeak] = useState("");
+	const [err, setErr] = useState<string | null>(null);
+	const recorderRef = useRef<MediaRecorder | null>(null);
+	const chunksRef = useRef<Blob[]>([]);
+
+	useEffect(() => {
+		if (!voice) return;
+		let alive = true;
+		void (async () => {
+			const res = await action.run((ctx) => voice.listSpeakers({}, ctx));
+			if (alive && res.kind === "done") {
+				setSpeakers(res.value.speakers);
+				setDefaultSpeaker(res.value.defaultSpeaker);
+				setModules(res.value.modules ?? []);
+				setPinEnabled(Boolean(res.value.pinEnabled));
+				if (res.value.defaultView === "radio" || res.value.defaultView === "chat") {
+					setViewMode(res.value.defaultView);
+				}
+			}
+		})();
+		return () => {
+			alive = false;
+		};
+	}, [voice]);
+
+	const activeId =
+		vs.selectedSpeaker && speakers.some((s) => s.id === vs.selectedSpeaker) ? vs.selectedSpeaker : defaultSpeaker;
+	const activeObj = speakers.find((s) => s.id === activeId);
+
+	const toggleTalk = async () => {
+		setErr(null);
+		if (recording) {
+			recorderRef.current?.stop();
+			setRecording(false);
+			return;
+		}
+		if (vs.playingKey || vs.queuedCount > 0) {
+			stopPlayback(true);
+		}
+		if (!voice) return;
+		try {
+			const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+			const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+				? "audio/webm;codecs=opus"
+				: MediaRecorder.isTypeSupported("audio/mp4")
+					? "audio/mp4"
+					: "";
+			const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+			chunksRef.current = [];
+			rec.ondataavailable = (ev) => {
+				if (ev.data.size > 0) chunksRef.current.push(ev.data);
+			};
+			rec.onstop = () => {
+				for (const track of stream.getTracks()) track.stop();
+				const finalMime = rec.mimeType || mimeType || "audio/webm";
+				const blob = new Blob(chunksRef.current, { type: finalMime });
+				void (async () => {
+					try {
+						const audioBase64 = await blobToBase64(blob);
+						const res = await action.run((ctx) => voice.stt({ audioBase64, mimeType: finalMime }, ctx));
+						if (res.kind === "done" && res.value.text) {
+							setTranscriptText(res.value.text);
+							setDraftSpeak(res.value.text);
+						} else if (res.kind === "failed") {
+							setErr(res.error);
+						}
+					} catch (e) {
+						setErr(e instanceof Error ? e.message : String(e));
+					}
+				})();
+			};
+			recorderRef.current = rec;
+			rec.start();
+			setRecording(true);
+		} catch (e) {
+			setErr(e instanceof Error ? e.message : "Mic unavailable");
+		}
+	};
+
+	const speakDraft = async () => {
+		const text = draftSpeak.trim();
+		if (!text || !voice) return;
+		setErr(null);
+		const res = await action.run((ctx) =>
+			voice.speak({ text, speaker: activeId, breakIn: true }, ctx),
+		);
+		if (res.kind === "done" && res.value.audioBase64) {
+			enqueueAudio(
+				{
+					key: `remote-${Date.now()}`,
+					audioBase64: res.value.audioBase64,
+					mimeType: res.value.mimeType,
+					captionText: text,
+					speakerLabel: res.value.speakerLabel,
+					pack: res.value.pack,
+					onCaption: (caption, speaker, pack) => {
+						void captionAction.run((ctx) =>
+							caption === null
+								? voice.caption({ clear: true }, ctx)
+								: voice.caption({ text: caption, speaker, pack, mood: "working" }, ctx),
+						);
+					},
+				},
+				true,
+			);
+			setDraftSpeak("");
+		} else if (res.kind === "failed") {
+			setErr(res.error);
+		}
+	};
+
+	const pct = vs.duration > 0 ? Math.min(100, Math.round((vs.currentTime / vs.duration) * 100)) : 0;
+
+	return (
+		<div
+			style={{
+				display: "flex",
+				flexDirection: "column",
+				gap: 12,
+				padding: 12,
+				height: "100%",
+				boxSizing: "border-box",
+				fontFamily: "var(--font-sans, system-ui, sans-serif)",
+			}}
+		>
+			{/* Top bar: Radio | Chat segmented toggle + Auto-speak + Speaker */}
+			<div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+				<div style={{ display: "inline-flex", gap: 4 }}>
+					<Button size="small" variant={viewMode === "radio" ? "primary" : "ghost"} onClick={() => setViewMode("radio")}>
+						Radio
+					</Button>
+					<Button size="small" variant={viewMode === "chat" ? "primary" : "ghost"} onClick={() => setViewMode("chat")}>
+						Chat
+					</Button>
+				</div>
+				<div style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+					<Button
+						size="small"
+						variant={vs.autoSpeak ? "primary" : "ghost"}
+						onClick={() => {
+							autoSpeakEnabled = !autoSpeakEnabled;
+							if (!autoSpeakEnabled && vs.playingKey) stopPlayback(true);
+							notify();
+						}}
+					>
+						{vs.autoSpeak ? "🔊 Auto" : "🔇 Auto"}
+					</Button>
+					{speakers.length > 1 ? (
+						<Button
+							size="small"
+							variant="ghost"
+							onClick={() => {
+								const idx = speakers.findIndex((s) => s.id === activeId);
+								const next = speakers[(idx + 1) % speakers.length];
+								if (next) setSavedSpeaker(next.id);
+							}}
+						>
+							{`🗣️ ${activeObj?.label ?? activeId}`}
+						</Button>
+					) : null}
+				</div>
+			</div>
+
+			{/* Live Caption + Progress */}
+			<div
+				style={{
+					padding: "10px 12px",
+					borderRadius: 10,
+					border: "1px solid rgba(255,255,255,0.12)",
+					background: "rgba(0,0,0,0.22)",
+					minHeight: viewMode === "radio" ? 72 : 48,
+					display: "flex",
+					flexDirection: "column",
+					justifyContent: "space-between",
+					gap: 6,
+				}}
+			>
+				<div style={{ fontSize: 13, lineHeight: 1.4, opacity: vs.caption ? 1 : 0.65 }}>
+					{vs.caption
+						? `${vs.playingSpeaker ? `${vs.playingSpeaker}: ` : ""}${vs.caption}`
+						: transcriptText
+							? `Heard: ${transcriptText}`
+							: "Standby — tap Play on any answer or hold Talk below."}
+				</div>
+				<div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, opacity: 0.7 }}>
+					<div
+						style={{
+							flex: 1,
+							height: 4,
+							borderRadius: 99,
+							background: "rgba(255,255,255,0.14)",
+							overflow: "hidden",
+						}}
+					>
+						<div style={{ width: `${pct}%`, height: "100%", background: "currentColor", transition: "width 120ms linear" }} />
+					</div>
+					<span>{`${formatClock(vs.currentTime)} / ${formatClock(vs.duration)}`}</span>
+				</div>
+			</div>
+
+			{/* Universal Audio Deck */}
+			<div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 6, flexWrap: "wrap" }}>
+				<Button size="small" variant="ghost" disabled={!vs.playingKey} onClick={() => seekBy(-5)}>
+					−5s
+				</Button>
+				<Button
+					size="small"
+					variant="primary"
+					disabled={!vs.playingKey && !vs.hasLastClip}
+					onClick={() => togglePlayPause()}
+				>
+					{vs.playingKey && !vs.isPaused ? "⏸ Pause" : "▶ Play"}
+				</Button>
+				<Button size="small" variant="ghost" disabled={!vs.playingKey} onClick={() => seekBy(5)}>
+					+5s
+				</Button>
+				<Button size="small" variant="ghost" disabled={!vs.hasLastClip} onClick={() => void replayLast()}>
+					🔁
+				</Button>
+				{vs.playingKey ? (
+					<Button size="small" variant="ghost" onClick={() => stopPlayback(true)}>
+						⚡ Stop
+					</Button>
+				) : null}
+			</div>
+
+			{/* Radio mode: big thumb Talk button | Chat mode: quick speak composer */}
+			{viewMode === "radio" ? (
+				<button
+					type="button"
+					disabled={!voice || action.pending}
+					onClick={() => void toggleTalk()}
+					style={{
+						marginTop: "auto",
+						padding: "24px 16px",
+						borderRadius: 16,
+						border: recording ? "2px solid #ff5c8a" : "1px solid rgba(255,255,255,0.18)",
+						background: recording ? "rgba(255,92,138,0.18)" : "rgba(255,255,255,0.06)",
+						color: "inherit",
+						fontSize: 16,
+						fontWeight: 600,
+						cursor: "pointer",
+					}}
+				>
+					{recording ? "⏹ TAP TO STOP & TRANSCRIBE" : action.pending ? "⏳ Working…" : "🎙️ TAP TO TALK (BARGE-IN)"}
+				</button>
+			) : (
+				<div style={{ display: "flex", gap: 6, marginTop: "auto" }}>
+					<input
+						type="text"
+						value={draftSpeak}
+						onChange={(e) => setDraftSpeak(e.target.value)}
+						onKeyDown={(e) => {
+							if (e.key === "Enter") void speakDraft();
+						}}
+						placeholder="Type a line to speak or tap 🎙️ to dictate…"
+						style={{
+							flex: 1,
+							padding: "6px 10px",
+							borderRadius: 8,
+							border: "1px solid rgba(255,255,255,0.16)",
+							background: "rgba(0,0,0,0.2)",
+							color: "inherit",
+							fontSize: 13,
+						}}
+					/>
+					<Button size="small" variant={recording ? "primary" : "ghost"} disabled={!voice} onClick={() => void toggleTalk()}>
+						{recording ? "⏹" : "🎙️"}
+					</Button>
+					<Button size="small" variant="primary" disabled={!voice || !draftSpeak.trim() || action.pending} onClick={() => void speakDraft()}>
+						🔊
+					</Button>
+				</div>
+			)}
+
+			{/* Config-driven optional modules footer (zero hardcoded personal UI) */}
+			{modules.length > 0 || pinEnabled ? (
+				<div style={{ display: "flex", gap: 6, flexWrap: "wrap", fontSize: 11, opacity: 0.7 }}>
+					{modules.map((mod) => (
+						<span key={mod} style={{ padding: "2px 6px", borderRadius: 6, border: "1px solid rgba(255,255,255,0.14)" }}>
+							{mod}
+						</span>
+					))}
+					{pinEnabled ? (
+						<span style={{ padding: "2px 6px", borderRadius: 6, border: "1px solid rgba(255,255,255,0.14)" }}>
+							📍 Pin enabled (one-shot)
+						</span>
+					) : null}
+				</div>
+			) : null}
+
+			{err ? <div style={{ fontSize: 12, color: "#ff7a9e" }}>{err}</div> : null}
 		</div>
 	);
 }
