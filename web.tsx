@@ -33,7 +33,13 @@ type QueueItem = {
 };
 
 const SPEAKER_STORAGE_KEY = "bottle.voice.selectedSpeaker";
+// Tiny valid 1-sample silent WAV to synchronously unlock HTMLAudioElement inside iOS Safari click gestures
+const SILENT_WAV_DATA_URL =
+	"data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
+let sharedAudioEl: HTMLAudioElement | null = null;
+let audioUnlocked = false;
+let activeBlobUrl: string | null = null;
 let currentAudio: HTMLAudioElement | null = null;
 let currentKey: string | null = null;
 let currentSpeakerLabel: string | null = null;
@@ -41,6 +47,7 @@ let currentCaption = "";
 let currentPaused = false;
 let currentTimeSec = 0;
 let currentDurationSec = 0;
+let lastPlaybackError: string | null = null;
 let lastPlayedItem: QueueItem | null = null;
 let autoSpeakEnabled = false;
 let selectedSpeakerId: string | null = readSavedSpeaker();
@@ -48,6 +55,55 @@ let clearCaptionFn: (() => void) | null = null;
 const playbackQueue: QueueItem[] = [];
 const spokenKeys = new Set<string>();
 const listeners = new Set<() => void>();
+
+function getSharedAudio(): HTMLAudioElement {
+	if (!sharedAudioEl) {
+		sharedAudioEl = new Audio();
+		sharedAudioEl.preload = "auto";
+		(sharedAudioEl as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+	}
+	return sharedAudioEl;
+}
+
+/** MUST be called synchronously inside a user click/tap handler before any `await` so iOS Safari allows playback. */
+function unlockAudioForGesture(): void {
+	const el = getSharedAudio();
+	if (audioUnlocked) return;
+	try {
+		el.src = SILENT_WAV_DATA_URL;
+		const p = el.play();
+		if (p && typeof p.then === "function") {
+			void p
+				.then(() => {
+					el.pause();
+					audioUnlocked = true;
+				})
+				.catch(() => {
+					// Will retry on next gesture
+				});
+		} else {
+			audioUnlocked = true;
+		}
+	} catch {
+		// Ignore gesture unlock errors
+	}
+}
+
+function base64ToBlobUrl(b64: string, mimeType: string): string {
+	const bin = atob(b64);
+	const bytes = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) {
+		bytes[i] = bin.charCodeAt(i);
+	}
+	return URL.createObjectURL(new Blob([bytes], { type: mimeType || "audio/mpeg" }));
+}
+
+function revokeActiveBlobUrl(): void {
+	if (activeBlobUrl) {
+		URL.revokeObjectURL(activeBlobUrl);
+		activeBlobUrl = null;
+	}
+}
 
 function readSavedSpeaker(): string | null {
 	try {
@@ -113,6 +169,7 @@ function useVoiceState() {
 		currentTime: currentTimeSec,
 		duration: currentDurationSec,
 		hasLastClip: lastPlayedItem !== null,
+		playbackError: lastPlaybackError,
 		queuedCount: playbackQueue.length,
 		autoSpeak: autoSpeakEnabled,
 		selectedSpeaker: selectedSpeakerId,
@@ -120,13 +177,17 @@ function useVoiceState() {
 }
 
 function togglePlayPause() {
+	unlockAudioForGesture();
 	if (!currentAudio) {
 		if (lastPlayedItem) startQueueItem(lastPlayedItem);
 		return;
 	}
 	if (currentAudio.paused) {
 		currentPaused = false;
-		void currentAudio.play().catch(() => {});
+		void currentAudio.play().catch((e) => {
+			lastPlaybackError = e instanceof Error ? e.message : String(e);
+			notify();
+		});
 	} else {
 		currentAudio.pause();
 		currentPaused = true;
@@ -158,10 +219,14 @@ function stopPlayback(flushQueue = true) {
 		playbackQueue.length = 0;
 	}
 	if (currentAudio) {
+		currentAudio.onended = null;
+		currentAudio.onerror = null;
+		currentAudio.ontimeupdate = null;
 		currentAudio.pause();
-		currentAudio.src = "";
+		currentAudio.removeAttribute("src");
 		currentAudio = null;
 	}
+	revokeActiveBlobUrl();
 	currentKey = null;
 	currentSpeakerLabel = null;
 	currentCaption = "";
@@ -180,8 +245,17 @@ function startQueueItem(item: QueueItem) {
 	const chunks = splitCaptionChunks(item.captionText);
 	let lastIdx = -1;
 	lastPlayedItem = item;
+	lastPlaybackError = null;
 	clearCaptionFn = () => item.onCaption(null, item.speakerLabel, item.pack);
-	const audio = new Audio(`data:${item.mimeType};base64,${item.audioBase64}`);
+	const audio = getSharedAudio();
+	audio.onended = null;
+	audio.onerror = null;
+	audio.ontimeupdate = null;
+	audio.pause();
+	revokeActiveBlobUrl();
+	activeBlobUrl = base64ToBlobUrl(item.audioBase64, item.mimeType);
+	audio.src = activeBlobUrl;
+	audio.currentTime = 0;
 	currentAudio = audio;
 	currentKey = item.key;
 	currentSpeakerLabel = item.speakerLabel;
@@ -210,8 +284,14 @@ function startQueueItem(item: QueueItem) {
 		}
 		notify();
 	};
-	const finish = () => {
+	const finish = (err?: unknown) => {
 		if (currentAudio !== audio) return;
+		if (err) {
+			lastPlaybackError = err instanceof Error ? err.message : String(err);
+		}
+		audio.onended = null;
+		audio.onerror = null;
+		audio.ontimeupdate = null;
 		currentAudio = null;
 		currentKey = null;
 		currentSpeakerLabel = null;
@@ -231,9 +311,9 @@ function startQueueItem(item: QueueItem) {
 			notify();
 		}
 	};
-	audio.onended = finish;
-	audio.onerror = finish;
-	void audio.play().catch(finish);
+	audio.onended = () => finish();
+	audio.onerror = () => finish(new Error("Audio element failed to decode/play"));
+	void audio.play().catch((e) => finish(e));
 }
 
 function enqueueAudio(item: QueueItem, breakIn = false) {
@@ -409,6 +489,7 @@ function VoiceHeaderControls() {
 				variant={autoSpeak ? "primary" : "ghost"}
 				title={autoSpeak ? "Auto-speak ON (click to mute)" : "Auto-speak OFF"}
 				onClick={() => {
+					unlockAudioForGesture();
 					autoSpeakEnabled = !autoSpeakEnabled;
 					if (!autoSpeakEnabled && playingKey) stopPlayback(true);
 					notify();
@@ -448,10 +529,13 @@ function VoiceAnswerFoot(props: AnswerFootProps) {
 	const voice = hold.kind === "ready" ? hold.held.plain : undefined;
 	const action = useAction();
 	const captionAction = useAction();
-	const { playingKey, autoSpeak, selectedSpeaker } = useVoiceState();
+	const { playingKey, autoSpeak, selectedSpeaker, playbackError } = useVoiceState();
+	const [rpcErr, setRpcErr] = useState<string | null>(null);
 	const isPlaying = playingKey === answer.key;
 
 	const speakNow = async (breakIn = false) => {
+		unlockAudioForGesture();
+		setRpcErr(null);
 		if (isPlaying) {
 			stopPlayback(true);
 			return;
@@ -467,6 +551,10 @@ function VoiceAnswerFoot(props: AnswerFootProps) {
 				ctx,
 			),
 		);
+		if (res.kind === "failed") {
+			setRpcErr(res.error);
+			return;
+		}
 		if (res.kind === "done" && res.value.audioBase64) {
 			enqueueAudio(
 				{
@@ -505,15 +593,19 @@ function VoiceAnswerFoot(props: AnswerFootProps) {
 				pending={action.pending}
 				disabled={!voice}
 				title={
-					!voice
-						? `Voice status: ${hold.kind}${hold.kind === "failed" ? ` (${hold.error})` : ""}`
-						: isPlaying
-							? "Stop playback"
-							: "Speak answer (click to play/barge-in)"
+					rpcErr
+						? `Voice error: ${rpcErr}`
+						: playbackError
+							? `Playback error: ${playbackError}`
+							: !voice
+								? `Voice status: ${hold.kind}${hold.kind === "failed" ? ` (${hold.error})` : ""}`
+								: isPlaying
+									? "Stop playback"
+									: "Speak answer (click to play/barge-in)"
 				}
 				onClick={() => void speakNow(true)}
 			>
-				{isPlaying ? "⏹" : !voice ? `🔊(${hold.kind})` : "🔊"}
+				{isPlaying ? "⏹" : rpcErr ? "⚠️" : !voice ? `🔊(${hold.kind})` : "🔊"}
 			</Button>
 		</div>
 	);
@@ -624,6 +716,7 @@ function VoiceRemotePanel() {
 	};
 
 	const speakDraft = async () => {
+		unlockAudioForGesture();
 		const text = draftSpeak.trim();
 		if (!text || !voice) return;
 		setErr(null);
@@ -835,7 +928,9 @@ function VoiceRemotePanel() {
 				</div>
 			) : null}
 
-			{err ? <div style={{ fontSize: 12, color: "#ff7a9e" }}>{err}</div> : null}
+			{err || vs.playbackError ? (
+				<div style={{ fontSize: 12, color: "#ff7a9e" }}>{err ?? vs.playbackError}</div>
+			) : null}
 		</div>
 	);
 }
