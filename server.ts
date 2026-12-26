@@ -945,7 +945,7 @@ export default defineFacet((host) => {
 							if (target.bearerToken) {
 								headers.Authorization = `Bearer ${target.bearerToken}`;
 							} else if (target.useBridgeAuth) {
-								const sel = selectProvider(cfg);
+								const sel = selectVoiceProvider(cfg);
 								if (sel.kind === "bridge" && sel.bearerToken) {
 									headers.Authorization = `Bearer ${sel.bearerToken}`;
 								}
