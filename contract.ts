@@ -29,11 +29,12 @@ export const EchoVoice = voicePlugin.remote("service", {
 				defaultView: opt(str()),
 				modules: opt(arr(str())),
 				pinEnabled: opt(bool()),
+				autoSpeak: opt(bool()),
 			}),
 		),
 		/** Transcribes a base64-encoded audio clip via voice-bridge `/v2/voice/stt` (`send=false`). */
 		stt: method(obj({ audioBase64: str(), mimeType: str() }), obj({ text: str() })),
-		/** Synthesizes speech via voice-bridge `/v2/voice/speak` with optional speaker/voice override & break_in. */
+		/** Synthesizes speech via voice-bridge `/v2/voice/speak` and returns an immediate streaming URL (plus cache info). */
 		speak: method(
 			obj({
 				text: str(),
@@ -44,6 +45,8 @@ export const EchoVoice = voicePlugin.remote("service", {
 			}),
 			obj({
 				audioBase64: str(),
+				streamUrl: opt(str()),
+				cached: opt(bool()),
 				mimeType: str(),
 				speaker: str(),
 				speakerLabel: str(),

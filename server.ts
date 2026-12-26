@@ -1,11 +1,15 @@
 // Bottle-Voice server facet: proxies STT and multi-speaker TTS requests to the local voice-bridge voice bridge (:8443),
 // loads optional external speaker profiles from ~/.config/bench-buddy/voices.json, and forwards live captions
 // (with speaker & pack hints) to Desk Goblin / BenchBuddy.
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { allow, constant, defineFacet, deny, type PiRoamPrincipal } from "@earendil-works/pi-roam/v1";
+import { allow, constant, contribute, defineFacet, deny, type PiRoamPrincipal } from "@earendil-works/pi-roam/v1";
+import { Http, type HttpRequest, type HttpResponse } from "@earendil-works/pi-roam/v1/server";
+import { ClipStream, startUpstreamClipPump } from "./clip-stream.ts";
 import { EchoVoice, EchoVoiceBot } from "./contract.ts";
+import { voicePlugin } from "./plugin.ts";
 
 const ECHO_D_BASE = process.env.BOTTLE_VOICE_URL ?? "http://127.0.0.1:8443";
 const BOTTLE_EMOTE_URL =
@@ -13,6 +17,48 @@ const BOTTLE_EMOTE_URL =
 const TOKENS_PATH = process.env.BOTTLE_VOICE_TOKENS_PATH ?? "";
 const NOT_PERSON = deny("bottle.voice: only a signed-in person may use voice");
 const NOT_ALLOWED = deny("bottle.voice: sign-in or session worker required");
+const CLIP_TTL_MS = 15 * 60 * 1000;
+const MAX_CACHED_CLIPS = 64;
+const CLIP_MEDIA_CSP: Readonly<Record<string, readonly string[]>> = {
+	"media-src": ["'self'", "blob:"],
+};
+
+type ClipEntry = {
+	readonly token: string;
+	readonly cacheKey: string;
+	readonly clip: ClipStream;
+	readonly createdAt: number;
+};
+
+const clipByToken = new Map<string, ClipEntry>();
+const tokenByCacheKey = new Map<string, string>();
+const inFlightByCacheKey = new Map<string, Promise<{ token: string; clip: ClipStream; cached: boolean }>>();
+
+function pruneExpiredClips(now = Date.now()): void {
+	for (const [token, entry] of clipByToken) {
+		if (now - entry.createdAt > CLIP_TTL_MS) {
+			clipByToken.delete(token);
+			if (tokenByCacheKey.get(entry.cacheKey) === token) {
+				tokenByCacheKey.delete(entry.cacheKey);
+			}
+		}
+	}
+	while (clipByToken.size > MAX_CACHED_CLIPS) {
+		const oldest = clipByToken.keys().next().value;
+		if (!oldest) break;
+		const entry = clipByToken.get(oldest);
+		clipByToken.delete(oldest);
+		if (entry && tokenByCacheKey.get(entry.cacheKey) === oldest) {
+			tokenByCacheKey.delete(entry.cacheKey);
+		}
+	}
+}
+
+function makeClipCacheKey(profile: SpeakerProfile, text: string): string {
+	return createHash("sha256")
+		.update(`${profile.id}|${profile.voiceId ?? ""}|${text}`)
+		.digest("hex");
+}
 
 type SpeakerProfile = {
 	readonly id: string;
@@ -29,6 +75,7 @@ type VoiceConfig = {
 	readonly defaultView: "auto" | "radio" | "chat";
 	readonly modules: readonly string[];
 	readonly pinEnabled: boolean;
+	readonly autoSpeak: boolean;
 };
 
 function profilesPath(): string {
@@ -49,6 +96,7 @@ function loadVoiceConfig(): VoiceConfig {
 			defaultView: "auto",
 			modules: [],
 			pinEnabled: false,
+			autoSpeak: false,
 		};
 	}
 	try {
@@ -60,6 +108,8 @@ function loadVoiceConfig(): VoiceConfig {
 			modules?: unknown;
 			pinEnabled?: boolean;
 			pin_enabled?: boolean;
+			autoSpeak?: boolean;
+			auto_speak?: boolean;
 			speakers?: Record<string, { label?: string; voiceId?: string; voice_id?: string; pack?: string }>;
 		};
 		const speakers: Record<string, SpeakerProfile> = {};
@@ -87,6 +137,7 @@ function loadVoiceConfig(): VoiceConfig {
 			? raw.modules.map((m) => String(m ?? "").trim()).filter((m) => m.length > 0 && m.length <= 48)
 			: [];
 		const pinEnabled = Boolean(raw.pinEnabled ?? raw.pin_enabled ?? false);
+		const autoSpeak = Boolean(raw.autoSpeak ?? raw.auto_speak ?? false);
 		return {
 			...(raw.bridgeUrl?.trim() ? { bridgeUrl: raw.bridgeUrl.trim() } : {}),
 			...(raw.tokensPath?.trim() ? { tokensPath: raw.tokensPath.trim() } : {}),
@@ -95,6 +146,7 @@ function loadVoiceConfig(): VoiceConfig {
 			defaultView,
 			modules,
 			pinEnabled,
+			autoSpeak,
 		};
 	} catch {
 		return {
@@ -105,6 +157,7 @@ function loadVoiceConfig(): VoiceConfig {
 			defaultView: "auto",
 			modules: [],
 			pinEnabled: false,
+			autoSpeak: false,
 		};
 	}
 }
@@ -227,7 +280,97 @@ function admitBotOrPerson(principal: PiRoamPrincipal) {
 	return NOT_ALLOWED;
 }
 
+async function prepareStreamClip(args: {
+	text: string;
+	profile: SpeakerProfile;
+	breakIn?: boolean;
+}): Promise<{ token: string; clip: ClipStream; cached: boolean }> {
+	pruneExpiredClips();
+	const cacheKey = makeClipCacheKey(args.profile, args.text);
+	const existingToken = tokenByCacheKey.get(cacheKey);
+	if (existingToken) {
+		const existing = clipByToken.get(existingToken);
+		if (existing && !existing.clip.error) {
+			return { token: existing.token, clip: existing.clip, cached: true };
+		}
+		tokenByCacheKey.delete(cacheKey);
+	}
+	const inflight = inFlightByCacheKey.get(cacheKey);
+	if (inflight) {
+		const res = await inflight;
+		return { ...res, cached: true };
+	}
+	const job = (async () => {
+		const { audioUrl } = await callEchoSpeak({ text: args.text, profile: args.profile, breakIn: args.breakIn });
+		const audioRes = await fetch(audioUrl, { headers: authHeaders() });
+		if (!audioRes.ok) {
+			throw new Error(`voice-bridge audio fetch failed (${audioRes.status})`);
+		}
+		const mimeType = audioRes.headers.get("content-type") ?? "audio/mpeg";
+		const clip = new ClipStream(mimeType);
+		const token = randomBytes(24).toString("hex");
+		const entry: ClipEntry = { token, cacheKey, clip, createdAt: Date.now() };
+		clipByToken.set(token, entry);
+		tokenByCacheKey.set(cacheKey, token);
+		pruneExpiredClips();
+		startUpstreamClipPump(audioRes, clip);
+		return { token, clip, cached: false };
+	})();
+	inFlightByCacheKey.set(cacheKey, job);
+	try {
+		return await job;
+	} finally {
+		inFlightByCacheKey.delete(cacheKey);
+	}
+}
+
+function serveClipRoute(request: HttpRequest): HttpResponse {
+	pruneExpiredClips();
+	const tok = request.query.get("tok")?.trim() ?? "";
+	if (!/^[a-f0-9]{48}$/.test(tok)) {
+		return { kind: "error", status: 404, message: "Audio clip not found" };
+	}
+	const entry = clipByToken.get(tok);
+	if (!entry) {
+		return { kind: "error", status: 404, message: "Audio clip expired or not found" };
+	}
+	const { clip } = entry;
+	if (clip.error && clip.totalBytes === 0) {
+		return { kind: "error", status: 502, message: clip.error };
+	}
+	if (clip.done && !clip.error) {
+		return {
+			kind: "bytes",
+			mime: clip.mimeType,
+			size: clip.totalBytes,
+			ranges: true,
+			inline: true,
+			headers: { "cache-control": "private, max-age=300" },
+			read: (offset, length, ctx) => clip.read(offset, length, ctx.abortSignal),
+		};
+	}
+	return {
+		kind: "bytes",
+		mime: clip.mimeType,
+		inline: true,
+		headers: { "cache-control": "no-store" },
+		read: (offset, length, ctx) => clip.read(offset, length, ctx.abortSignal),
+	};
+}
+
 export default defineFacet((host) => {
+	contribute(host, voicePlugin.id("http-clips"), (self) => {
+		self.contribute(Http, {
+			csp: CLIP_MEDIA_CSP,
+			routes: {
+				"GET /bottle/voice/clip": {
+					public: true,
+					handler: async (request) => serveClipRoute(request),
+				},
+			},
+		});
+	});
+
 	host.serve(
 		EchoVoice,
 		() => ({
@@ -244,6 +387,7 @@ export default defineFacet((host) => {
 					defaultView: cfg.defaultView,
 					modules: [...cfg.modules],
 					pinEnabled: cfg.pinEnabled,
+					autoSpeak: cfg.autoSpeak,
 				};
 			},
 
@@ -282,16 +426,12 @@ export default defineFacet((host) => {
 					};
 				}
 
-				const { audioUrl } = await callEchoSpeak({ text: trimmed, profile, breakIn });
-				const audioRes = await fetch(audioUrl, { headers: authHeaders() });
-				if (!audioRes.ok) {
-					throw new Error(`voice-bridge audio fetch failed (${audioRes.status})`);
-				}
-				const buf = Buffer.from(await audioRes.arrayBuffer());
-				const ct = audioRes.headers.get("content-type") ?? "audio/mpeg";
+				const { token, clip, cached } = await prepareStreamClip({ text: trimmed, profile, breakIn });
 				return {
-					audioBase64: buf.toString("base64"),
-					mimeType: ct,
+					audioBase64: "",
+					streamUrl: `/bottle/voice/clip?tok=${token}`,
+					cached,
+					mimeType: clip.mimeType,
 					speaker: profile.id,
 					speakerLabel: profile.label,
 					...(profile.pack ? { pack: profile.pack } : {}),

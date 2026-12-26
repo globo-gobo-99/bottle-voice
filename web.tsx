@@ -1,10 +1,12 @@
 // Bottle-Voice web facet:
+// - Title Bar mute / auto-speak / stop / speaker controls (`pageHold` + `TitleBarItem`, visible on every page)
 // - Mic/PTT dictation button in the composer (`composerPart`, slot "controls") with instant barge-in interrupt
-// - Speak/Stop button on every finished answer (`AnswerFoot` replacement) with multi-speaker FIFO queue
-// - Auto-speak toggle + Speaker selector pill in the session header (`SessionParts`, slot "header")
+// - Speak/Stop button on every finished answer (`AnswerFoot` replacement) with streaming HTTP proxy + multi-speaker FIFO queue
+// - Header controls in placed sessions (`SessionParts`, slot "header") + Voice Remote side pane
 import { Button } from "@earendil-works/elanor-react";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
-import { Components, componentOf, useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
+import { Components, componentOf, pageHold, useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
+import { TitleBarItem } from "@earendil-works/pi-roam/v1/web/chrome";
 import {
 	AnswerFoot,
 	type AnswerFootProps,
@@ -24,7 +26,8 @@ type SpeakerOption = { readonly id: string; readonly label: string; readonly pac
 
 type QueueItem = {
 	readonly key: string;
-	readonly audioBase64: string;
+	readonly streamUrl?: string;
+	readonly audioBase64?: string;
 	readonly mimeType: string;
 	readonly captionText: string;
 	readonly speakerLabel: string;
@@ -33,6 +36,7 @@ type QueueItem = {
 };
 
 const SPEAKER_STORAGE_KEY = "bottle.voice.selectedSpeaker";
+const AUTO_SPEAK_STORAGE_KEY = "bottle.voice.autoSpeak";
 // Tiny valid 1-sample silent WAV to synchronously unlock HTMLAudioElement inside iOS Safari click gestures
 const SILENT_WAV_DATA_URL =
 	"data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
@@ -49,12 +53,42 @@ let currentTimeSec = 0;
 let currentDurationSec = 0;
 let lastPlaybackError: string | null = null;
 let lastPlayedItem: QueueItem | null = null;
-let autoSpeakEnabled = false;
+let autoSpeakEnabled = readSavedAutoSpeak() ?? false;
+let autoSpeakInitializedFromConfig = false;
+let playbackEpoch = 0;
 let selectedSpeakerId: string | null = readSavedSpeaker();
 let clearCaptionFn: (() => void) | null = null;
 const playbackQueue: QueueItem[] = [];
 const spokenKeys = new Set<string>();
+const loadingKeys = new Set<string>();
 const listeners = new Set<() => void>();
+
+function readSavedAutoSpeak(): boolean | null {
+	try {
+		const raw = globalThis.localStorage?.getItem(AUTO_SPEAK_STORAGE_KEY);
+		if (raw === "true") return true;
+		if (raw === "false") return false;
+		return null;
+	} catch {
+		return null;
+	}
+}
+
+function setAutoSpeak(next: boolean, persist = true): void {
+	autoSpeakEnabled = next;
+	if (persist) {
+		try {
+			globalThis.localStorage?.setItem(AUTO_SPEAK_STORAGE_KEY, next ? "true" : "false");
+		} catch {
+			// Ignore private browsing storage errors
+		}
+	}
+	if (!next && (currentKey || loadingKeys.size > 0 || playbackQueue.length > 0)) {
+		stopPlayback(true);
+		return;
+	}
+	notify();
+}
 
 function getSharedAudio(): HTMLAudioElement {
 	if (!sharedAudioEl) {
@@ -171,6 +205,8 @@ function useVoiceState() {
 		hasLastClip: lastPlayedItem !== null,
 		playbackError: lastPlaybackError,
 		queuedCount: playbackQueue.length,
+		loadingCount: loadingKeys.size,
+		isKeyLoading: (key: string) => loadingKeys.has(key),
 		autoSpeak: autoSpeakEnabled,
 		selectedSpeaker: selectedSpeakerId,
 	};
@@ -213,10 +249,12 @@ function replayLast(): boolean {
 	return false;
 }
 
-/** Immediate barge-in stop: kills active audio, flushes queued speakers, and clears BenchBuddy caption. */
+/** Immediate barge-in stop: kills active audio, flushes queued speakers, and clears Bottle-Buddy caption. */
 function stopPlayback(flushQueue = true) {
 	if (flushQueue) {
+		playbackEpoch += 1;
 		playbackQueue.length = 0;
+		loadingKeys.clear();
 	}
 	if (currentAudio) {
 		currentAudio.onended = null;
@@ -253,8 +291,14 @@ function startQueueItem(item: QueueItem) {
 	audio.ontimeupdate = null;
 	audio.pause();
 	revokeActiveBlobUrl();
-	activeBlobUrl = base64ToBlobUrl(item.audioBase64, item.mimeType);
-	audio.src = activeBlobUrl;
+	if (item.streamUrl) {
+		audio.src = item.streamUrl;
+	} else if (item.audioBase64) {
+		activeBlobUrl = base64ToBlobUrl(item.audioBase64, item.mimeType);
+		audio.src = activeBlobUrl;
+	} else {
+		return;
+	}
 	audio.currentTime = 0;
 	currentAudio = audio;
 	currentKey = item.key;
@@ -287,7 +331,10 @@ function startQueueItem(item: QueueItem) {
 	const finish = (err?: unknown) => {
 		if (currentAudio !== audio) return;
 		if (err) {
-			lastPlaybackError = err instanceof Error ? err.message : String(err);
+			const msg = err instanceof Error ? err.message : String(err);
+			lastPlaybackError = msg.toLowerCase().includes("notallowed")
+				? "Browser blocked autoplay — tap 🔊 or ▶ once to unlock audio"
+				: msg;
 		}
 		audio.onended = null;
 		audio.onerror = null;
@@ -317,7 +364,7 @@ function startQueueItem(item: QueueItem) {
 }
 
 function enqueueAudio(item: QueueItem, breakIn = false) {
-	if (!item.audioBase64) return;
+	if (!item.streamUrl && !item.audioBase64) return;
 	if (breakIn) {
 		stopPlayback(true);
 		startQueueItem(item);
@@ -347,6 +394,7 @@ function blobToBase64(blob: Blob): Promise<string> {
 // --- Facet registration ---
 
 export default defineFacet((_host, self) => {
+	pageHold(self, VoiceTitleBarHold);
 	composerPart(self, {
 		slot: "controls",
 		part: voicePlugin.id("dictate"),
@@ -370,6 +418,111 @@ export default defineFacet((_host, self) => {
 
 const EMPTY_PARAMS = {} as const;
 const NO_READ = [] as const;
+
+function useSpeakersList() {
+	const hold = useHeld(EchoVoice, EMPTY_PARAMS, NO_READ);
+	const voice = hold.kind === "ready" ? hold.held.plain : undefined;
+	const action = useAction();
+	const [speakers, setSpeakers] = useState<readonly SpeakerOption[]>([]);
+	const [defaultSpeaker, setDefaultSpeaker] = useState<string>("echo");
+
+	useEffect(() => {
+		if (!voice) return;
+		let alive = true;
+		void (async () => {
+			const res = await action.run((ctx) => voice.listSpeakers({}, ctx));
+			if (alive && res.kind === "done") {
+				setSpeakers(res.value.speakers);
+				setDefaultSpeaker(res.value.defaultSpeaker);
+				if (!autoSpeakInitializedFromConfig) {
+					autoSpeakInitializedFromConfig = true;
+					if (readSavedAutoSpeak() === null && res.value.autoSpeak === true) {
+						setAutoSpeak(true, false);
+					}
+				}
+			}
+		})();
+		return () => {
+			alive = false;
+		};
+	}, [voice]);
+
+	return { voice, speakers, defaultSpeaker };
+}
+
+// --- Persistent Title Bar Mute / Status / Speaker Controls (supported on every Coding & Home screen) ---
+
+function VoiceTitleBarHold() {
+	const { speakers, defaultSpeaker } = useSpeakersList();
+	const { autoSpeak, playingKey, playingSpeaker, queuedCount, loadingCount, playbackError, selectedSpeaker } =
+		useVoiceState();
+
+	const activeId = selectedSpeaker && speakers.some((s) => s.id === selectedSpeaker) ? selectedSpeaker : defaultSpeaker;
+	const activeObj = speakers.find((s) => s.id === activeId);
+
+	const cycleSpeaker = () => {
+		if (speakers.length <= 1) return;
+		const idx = speakers.findIndex((s) => s.id === activeId);
+		const next = speakers[(idx + 1) % speakers.length];
+		if (next) setSavedSpeaker(next.id);
+	};
+
+	const isBusy = Boolean(playingKey || loadingCount > 0 || queuedCount > 0);
+	const muteIcon = loadingCount > 0 && !playingKey ? "⏳" : autoSpeak ? "🔊" : "🔇";
+	const muteLabel = loadingCount > 0 && !playingKey ? "⏳" : autoSpeak ? "🔊 Auto" : "🔇";
+
+	return (
+		<>
+			<TitleBarItem id="bottle.voice.mute">
+				<div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+					<Button
+						size="small"
+						variant={autoSpeak ? "primary" : "ghost"}
+						title={
+							playbackError
+								? `${playbackError} — click to toggle auto-speak`
+								: autoSpeak
+									? "Auto-speak ON (click to mute & stop)"
+									: "Voice muted (click to enable auto-speak)"
+						}
+						onClick={() => {
+							unlockAudioForGesture();
+							setAutoSpeak(!autoSpeakEnabled);
+						}}
+					>
+						{muteLabel}
+					</Button>
+					{isBusy ? (
+						<Button
+							size="small"
+							variant="ghost"
+							title={`Stop speech${playingSpeaker ? ` (${playingSpeaker})` : ""}`}
+							onClick={() => stopPlayback(true)}
+						>
+							{`⏹${playingSpeaker ? ` ${playingSpeaker}` : ""}${queuedCount > 0 ? ` +${queuedCount}` : ""}`}
+						</Button>
+					) : playbackError ? (
+						<span title={playbackError} style={{ fontSize: 12 }}>
+							{muteIcon === "🔇" ? "" : "⚠️"}
+						</span>
+					) : null}
+				</div>
+			</TitleBarItem>
+			{speakers.length > 1 ? (
+				<TitleBarItem id="bottle.voice.speaker">
+					<Button
+						size="small"
+						variant="ghost"
+						title="Switch voice persona"
+						onClick={cycleSpeaker}
+					>
+						{`🗣️ ${activeObj?.label ?? activeId}`}
+					</Button>
+				</TitleBarItem>
+			) : null}
+		</>
+	);
+}
 
 // --- Composer Mic Button (STT + Instant Barge-In Interruption) ---
 
@@ -447,30 +600,11 @@ function DictateButton({ insert, focus }: ComposerButtonProps) {
 	);
 }
 
-// --- Session Header Auto-Speak + Multi-Speaker Picker + Interrupt ---
+// --- Placed Session Header Auto-Speak + Multi-Speaker Picker + Interrupt ---
 
 function VoiceHeaderControls() {
-	const hold = useHeld(EchoVoice, EMPTY_PARAMS, NO_READ);
-	const voice = hold.kind === "ready" ? hold.held.plain : undefined;
-	const action = useAction();
-	const { autoSpeak, playingKey, playingSpeaker, queuedCount, selectedSpeaker } = useVoiceState();
-	const [speakers, setSpeakers] = useState<readonly SpeakerOption[]>([]);
-	const [defaultSpeaker, setDefaultSpeaker] = useState<string>("echo");
-
-	useEffect(() => {
-		if (!voice) return;
-		let alive = true;
-		void (async () => {
-			const res = await action.run((ctx) => voice.listSpeakers({}, ctx));
-			if (alive && res.kind === "done") {
-				setSpeakers(res.value.speakers);
-				setDefaultSpeaker(res.value.defaultSpeaker);
-			}
-		})();
-		return () => {
-			alive = false;
-		};
-	}, [voice]);
+	const { speakers, defaultSpeaker } = useSpeakersList();
+	const { autoSpeak, playingKey, playingSpeaker, queuedCount, loadingCount, selectedSpeaker } = useVoiceState();
 
 	const activeId = selectedSpeaker && speakers.some((s) => s.id === selectedSpeaker) ? selectedSpeaker : defaultSpeaker;
 	const activeObj = speakers.find((s) => s.id === activeId);
@@ -490,12 +624,10 @@ function VoiceHeaderControls() {
 				title={autoSpeak ? "Auto-speak ON (click to mute)" : "Auto-speak OFF"}
 				onClick={() => {
 					unlockAudioForGesture();
-					autoSpeakEnabled = !autoSpeakEnabled;
-					if (!autoSpeakEnabled && playingKey) stopPlayback(true);
-					notify();
+					setAutoSpeak(!autoSpeakEnabled);
 				}}
 			>
-				{autoSpeak ? "🔊 Voice" : "🔇 Voice"}
+				{loadingCount > 0 && !playingKey ? "⏳ Voice" : autoSpeak ? "🔊 Voice" : "🔇 Voice"}
 			</Button>
 			{speakers.length > 1 ? (
 				<Button
@@ -507,7 +639,7 @@ function VoiceHeaderControls() {
 					{`🗣️ ${activeObj?.label ?? activeId}`}
 				</Button>
 			) : null}
-			{playingKey ? (
+			{playingKey || loadingCount > 0 ? (
 				<Button
 					size="small"
 					variant="ghost"
@@ -521,7 +653,7 @@ function VoiceHeaderControls() {
 	);
 }
 
-// --- Answer Foot Speak Button (TTS + Multi-Speaker Queue) ---
+// --- Answer Foot Speak Button (Streaming TTS + Multi-Speaker Queue) ---
 
 function VoiceAnswerFoot(props: AnswerFootProps) {
 	const { BuiltIn, answer, arrived } = props;
@@ -529,9 +661,10 @@ function VoiceAnswerFoot(props: AnswerFootProps) {
 	const voice = hold.kind === "ready" ? hold.held.plain : undefined;
 	const action = useAction();
 	const captionAction = useAction();
-	const { playingKey, autoSpeak, selectedSpeaker, playbackError } = useVoiceState();
+	const { playingKey, autoSpeak, selectedSpeaker, playbackError, isKeyLoading } = useVoiceState();
 	const [rpcErr, setRpcErr] = useState<string | null>(null);
 	const isPlaying = playingKey === answer.key;
+	const isLoading = isKeyLoading(answer.key);
 
 	const speakNow = async (breakIn = false) => {
 		unlockAudioForGesture();
@@ -541,39 +674,51 @@ function VoiceAnswerFoot(props: AnswerFootProps) {
 			return;
 		}
 		if (!voice) return;
-		const res = await action.run((ctx) =>
-			voice.speak(
-				{
-					text: answer.markdown,
-					...(selectedSpeaker ? { speaker: selectedSpeaker } : {}),
-					...(breakIn ? { breakIn: true } : {}),
-				},
-				ctx,
-			),
-		);
-		if (res.kind === "failed") {
-			setRpcErr(res.error);
-			return;
-		}
-		if (res.kind === "done" && res.value.audioBase64) {
-			enqueueAudio(
-				{
-					key: answer.key,
-					audioBase64: res.value.audioBase64,
-					mimeType: res.value.mimeType,
-					captionText: answer.markdown,
-					speakerLabel: res.value.speakerLabel,
-					pack: res.value.pack,
-					onCaption: (caption, speaker, pack) => {
-						void captionAction.run((ctx) =>
-							caption === null
-								? voice.caption({ clear: true }, ctx)
-								: voice.caption({ text: caption, speaker, pack, mood: "working" }, ctx),
-						);
+		const myEpoch = playbackEpoch;
+		loadingKeys.add(answer.key);
+		notify();
+		try {
+			const res = await action.run((ctx) =>
+				voice.speak(
+					{
+						text: answer.markdown,
+						...(selectedSpeaker ? { speaker: selectedSpeaker } : {}),
+						...(breakIn ? { breakIn: true } : {}),
 					},
-				},
-				breakIn,
+					ctx,
+				),
 			);
+			if (res.kind === "failed") {
+				setRpcErr(res.error);
+				return;
+			}
+			if (!breakIn && myEpoch !== playbackEpoch) {
+				return;
+			}
+			if (res.kind === "done" && (res.value.streamUrl || res.value.audioBase64)) {
+				enqueueAudio(
+					{
+						key: answer.key,
+						streamUrl: res.value.streamUrl,
+						audioBase64: res.value.audioBase64,
+						mimeType: res.value.mimeType,
+						captionText: answer.markdown,
+						speakerLabel: res.value.speakerLabel,
+						pack: res.value.pack,
+						onCaption: (caption, speaker, pack) => {
+							void captionAction.run((ctx) =>
+								caption === null
+									? voice.caption({ clear: true }, ctx)
+									: voice.caption({ text: caption, speaker, pack, mood: "working" }, ctx),
+							);
+						},
+					},
+					breakIn,
+				);
+			}
+		} finally {
+			loadingKeys.delete(answer.key);
+			notify();
 		}
 	};
 
@@ -599,13 +744,15 @@ function VoiceAnswerFoot(props: AnswerFootProps) {
 							? `Playback error: ${playbackError}`
 							: !voice
 								? `Voice status: ${hold.kind}${hold.kind === "failed" ? ` (${hold.error})` : ""}`
-								: isPlaying
-									? "Stop playback"
-									: "Speak answer (click to play/barge-in)"
+								: isLoading
+									? "Synthesizing audio…"
+									: isPlaying
+										? "Stop playback"
+										: "Speak answer (click to play/barge-in)"
 				}
 				onClick={() => void speakNow(true)}
 			>
-				{isPlaying ? "⏹" : rpcErr ? "⚠️" : !voice ? `🔊(${hold.kind})` : "🔊"}
+				{isLoading ? "⏳" : isPlaying ? "⏹" : rpcErr ? "⚠️" : !voice ? `🔊(${hold.kind})` : "🔊"}
 			</Button>
 		</div>
 	);
@@ -720,31 +867,40 @@ function VoiceRemotePanel() {
 		const text = draftSpeak.trim();
 		if (!text || !voice) return;
 		setErr(null);
-		const res = await action.run((ctx) =>
-			voice.speak({ text, speaker: activeId, breakIn: true }, ctx),
-		);
-		if (res.kind === "done" && res.value.audioBase64) {
-			enqueueAudio(
-				{
-					key: `remote-${Date.now()}`,
-					audioBase64: res.value.audioBase64,
-					mimeType: res.value.mimeType,
-					captionText: text,
-					speakerLabel: res.value.speakerLabel,
-					pack: res.value.pack,
-					onCaption: (caption, speaker, pack) => {
-						void captionAction.run((ctx) =>
-							caption === null
-								? voice.caption({ clear: true }, ctx)
-								: voice.caption({ text: caption, speaker, pack, mood: "working" }, ctx),
-						);
-					},
-				},
-				true,
+		const key = `remote-${Date.now()}`;
+		loadingKeys.add(key);
+		notify();
+		try {
+			const res = await action.run((ctx) =>
+				voice.speak({ text, speaker: activeId, breakIn: true }, ctx),
 			);
-			setDraftSpeak("");
-		} else if (res.kind === "failed") {
-			setErr(res.error);
+			if (res.kind === "done" && (res.value.streamUrl || res.value.audioBase64)) {
+				enqueueAudio(
+					{
+						key,
+						streamUrl: res.value.streamUrl,
+						audioBase64: res.value.audioBase64,
+						mimeType: res.value.mimeType,
+						captionText: text,
+						speakerLabel: res.value.speakerLabel,
+						pack: res.value.pack,
+						onCaption: (caption, speaker, pack) => {
+							void captionAction.run((ctx) =>
+								caption === null
+									? voice.caption({ clear: true }, ctx)
+									: voice.caption({ text: caption, speaker, pack, mood: "working" }, ctx),
+							);
+						},
+					},
+					true,
+				);
+				setDraftSpeak("");
+			} else if (res.kind === "failed") {
+				setErr(res.error);
+			}
+		} finally {
+			loadingKeys.delete(key);
+			notify();
 		}
 	};
 
@@ -777,9 +933,8 @@ function VoiceRemotePanel() {
 						size="small"
 						variant={vs.autoSpeak ? "primary" : "ghost"}
 						onClick={() => {
-							autoSpeakEnabled = !autoSpeakEnabled;
-							if (!autoSpeakEnabled && vs.playingKey) stopPlayback(true);
-							notify();
+							unlockAudioForGesture();
+							setAutoSpeak(!vs.autoSpeak);
 						}}
 					>
 						{vs.autoSpeak ? "🔊 Auto" : "🔇 Auto"}
@@ -814,12 +969,14 @@ function VoiceRemotePanel() {
 					gap: 6,
 				}}
 			>
-				<div style={{ fontSize: 13, lineHeight: 1.4, opacity: vs.caption ? 1 : 0.65 }}>
+				<div style={{ fontSize: 13, lineHeight: 1.4, opacity: vs.caption || vs.loadingCount > 0 ? 1 : 0.65 }}>
 					{vs.caption
 						? `${vs.playingSpeaker ? `${vs.playingSpeaker}: ` : ""}${vs.caption}`
-						: transcriptText
-							? `Heard: ${transcriptText}`
-							: "Standby — tap Play on any answer or hold Talk below."}
+						: vs.loadingCount > 0
+							? "⏳ Synthesizing voice stream…"
+							: transcriptText
+								? `Heard: ${transcriptText}`
+								: "Standby — tap Play on any answer or hold Talk below."}
 				</div>
 				<div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, opacity: 0.7 }}>
 					<div
