@@ -942,9 +942,8 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
         const finalMime = rec.mimeType || mime || "audio/mp4";
         const blob = new Blob(recChunks, { type: finalMime });
         for (const tr of stream.getTracks()) tr.stop();
-        try {
-          if (navigator.audioSession) navigator.audioSession.type = "playback";
-        } catch (_) {}
+        // Keep navigator.audioSession.type = "play-and-record" on iOS Safari so AirPods
+        // do not wedge on repeated playback -> HFP mic switches (proven echo-d pattern).
         const reader = new FileReader();
         reader.onloadend = async () => {
           try {
@@ -957,7 +956,7 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
             });
             const heard = (stt.text || "").trim();
             if (!heard) {
-              els.captionText.textContent = "No speech detected.";
+              els.captionText.textContent = "No speech detected (" + blob.size + " B " + finalMime + ").";
               els.captionText.className = "caption-text idle";
             } else if (state.recordingTarget === "input") {
               els.chatInput.value = (els.chatInput.value ? els.chatInput.value + " " : "") + heard;
