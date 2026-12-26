@@ -417,6 +417,15 @@ async function listHudSessions(
 		return [];
 	}
 	out.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+	const extTargets = loadVoiceConfig().externalTargets;
+	for (const t of extTargets) {
+		out.push({
+			session: `ext:${t.id}`,
+			name: `⚡ ${t.label}`,
+			state: "external",
+			lastActivityAt: 0,
+		});
+	}
 	return out;
 }
 
@@ -876,6 +885,13 @@ export default defineFacet((host) => {
 							return { kind: "error", status: 401, message: "bottle.voice: sign-in or HUD token required" };
 						}
 						const session = (request.query.get("session") ?? "").trim() as SessionId;
+						if (session.startsWith("ext:")) {
+							return {
+								kind: "json",
+								headers: { "cache-control": "no-store" },
+								value: { ok: true, session, sessionState: "external", entries: [] },
+							};
+						}
 						const serverHost = runtime.value?.host;
 						if (!session || !serverHost) {
 							return { kind: "json", value: { ok: true, entries: [], sessionState: "idle" } };
@@ -915,9 +931,56 @@ export default defineFacet((host) => {
 						} | null;
 						const session = (body?.session ?? "").trim() as SessionId;
 						const text = (body?.text ?? "").trim();
-						const serverHost = runtime.value?.host;
-						if (!session || !text || !serverHost) {
+						if (!session || !text) {
 							return { kind: "error", status: 400, message: "session and text required" };
+						}
+						if (session.startsWith("ext:")) {
+							const targetId = session.slice(4);
+							const cfg = loadVoiceConfig();
+							const target = cfg.externalTargets.find((t) => t.id === targetId);
+							if (!target) {
+								return { kind: "error", status: 404, message: `Unknown external target: ${targetId}` };
+							}
+							const headers: Record<string, string> = { "Content-Type": "application/json" };
+							if (target.bearerToken) {
+								headers.Authorization = `Bearer ${target.bearerToken}`;
+							} else if (target.useBridgeAuth) {
+								const sel = selectProvider(cfg);
+								if (sel.kind === "bridge" && sel.bearerToken) {
+									headers.Authorization = `Bearer ${sel.bearerToken}`;
+								}
+							}
+							const payload: Record<string, unknown> = {
+								...(target.extraBody ?? {}),
+								[target.bodyField || "text"]: text,
+							};
+							try {
+								const upstream = await fetch(target.webhookUrl, {
+									method: "POST",
+									headers,
+									body: JSON.stringify(payload),
+									signal: AbortSignal.timeout(10_000),
+								});
+								if (!upstream.ok) {
+									const detail = await upstream.text().catch(() => upstream.statusText);
+									return {
+										kind: "error",
+										status: 502,
+										message: `External target '${target.label}' failed (${upstream.status}): ${detail.slice(0, 160)}`,
+									};
+								}
+								return { kind: "json", value: { ok: true, session, external: true, target: target.id } };
+							} catch (e) {
+								return {
+									kind: "error",
+									status: 502,
+									message: `External target '${target.label}' unreachable: ${e instanceof Error ? e.message : String(e)}`,
+								};
+							}
+						}
+						const serverHost = runtime.value?.host;
+						if (!serverHost) {
+							return { kind: "error", status: 503, message: "server host unavailable" };
 						}
 						const reqId = uuidv7();
 						await serverHost.root(async (root) => {

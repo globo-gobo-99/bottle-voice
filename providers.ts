@@ -27,6 +27,16 @@ export type SpeakerProfile = {
 	readonly pack?: string;
 };
 
+export type ExternalTarget = {
+	readonly id: string;
+	readonly label: string;
+	readonly webhookUrl: string;
+	readonly bearerToken?: string;
+	readonly useBridgeAuth?: boolean;
+	readonly bodyField?: string;
+	readonly extraBody?: Record<string, unknown>;
+};
+
 export type VoiceConfig = {
 	readonly bridgeUrl?: string;
 	readonly tokensPath?: string;
@@ -42,6 +52,7 @@ export type VoiceConfig = {
 	readonly openaiSttModel: string;
 	readonly defaultSpeaker: string;
 	readonly speakers: Record<string, SpeakerProfile>;
+	readonly externalTargets: readonly ExternalTarget[];
 	readonly defaultView: "auto" | "radio" | "chat";
 	readonly modules: readonly string[];
 	readonly pinEnabled: boolean;
@@ -230,6 +241,7 @@ export function defaultVoiceConfig(): VoiceConfig {
 		speakers: {
 			default: { id: "default", label: "Default" },
 		},
+		externalTargets: [],
 		defaultView: "auto",
 		modules: [],
 		pinEnabled: false,
@@ -265,6 +277,7 @@ export function loadVoiceConfig(env: NodeJS.ProcessEnv = process.env): VoiceConf
 			pin_enabled?: boolean;
 			autoSpeak?: boolean;
 			auto_speak?: boolean;
+			externalTargets?: unknown;
 			speakers?: Record<
 				string,
 				{
@@ -317,6 +330,39 @@ export function loadVoiceConfig(env: NodeJS.ProcessEnv = process.env): VoiceConf
 		const openaiTtsModel = (raw.openaiTtsModel ?? "").trim() || "gpt-4o-mini-tts";
 		const openaiSttModel = (raw.openaiSttModel ?? "").trim() || "gpt-4o-mini-transcribe";
 
+		const externalTargets: ExternalTarget[] = [];
+		const seenExt = new Set<string>();
+		if (Array.isArray(raw.externalTargets)) {
+			for (const item of raw.externalTargets) {
+				if (!item || typeof item !== "object") continue;
+				const rec = item as Record<string, unknown>;
+				const id = String(rec.id ?? "")
+					.trim()
+					.toLowerCase();
+				const webhookUrl = String(rec.webhookUrl ?? rec.webhook_url ?? "").trim();
+				if (!id || !/^[a-z0-9][a-z0-9._-]{0,47}$/.test(id) || seenExt.has(id)) continue;
+				if (!/^https?:\/\/\S+$/i.test(webhookUrl)) continue;
+				seenExt.add(id);
+				const label = String(rec.label ?? id).trim() || id;
+				const bearerToken = String(rec.bearerToken ?? rec.bearer_token ?? "").trim() || undefined;
+				const bodyField = String(rec.bodyField ?? rec.body_field ?? "").trim() || undefined;
+				const useBridgeAuth = Boolean(rec.useBridgeAuth ?? rec.use_bridge_auth ?? false);
+				const extraBody =
+					rec.extraBody && typeof rec.extraBody === "object" && !Array.isArray(rec.extraBody)
+						? (rec.extraBody as Record<string, unknown>)
+						: undefined;
+				externalTargets.push({
+					id,
+					label,
+					webhookUrl,
+					...(bearerToken ? { bearerToken } : {}),
+					...(useBridgeAuth ? { useBridgeAuth: true } : {}),
+					...(bodyField ? { bodyField } : {}),
+					...(extraBody ? { extraBody } : {}),
+				});
+			}
+		}
+
 		return {
 			...(raw.bridgeUrl?.trim() ? { bridgeUrl: raw.bridgeUrl.trim().replace(/\/+$/, "") } : {}),
 			...(raw.tokensPath?.trim() ? { tokensPath: raw.tokensPath.trim() } : {}),
@@ -332,6 +378,7 @@ export function loadVoiceConfig(env: NodeJS.ProcessEnv = process.env): VoiceConf
 			openaiSttModel,
 			defaultSpeaker,
 			speakers,
+			externalTargets,
 			defaultView,
 			modules,
 			pinEnabled: Boolean(raw.pinEnabled ?? raw.pin_enabled ?? false),
