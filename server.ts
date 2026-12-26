@@ -27,6 +27,7 @@ import {
 	type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import {
+	cookie,
 	Http,
 	type HttpRequest,
 	type HttpResponse,
@@ -39,7 +40,7 @@ import {
 import { AgentKind, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import type { ClipStream } from "./clip-stream.ts";
 import { BottleVoice, BottleVoiceBot, VoiceSessionFeed } from "./contract.ts";
-import { hudCspHeader, renderHudHtml, renderHudUnauthorizedHtml } from "./hud.ts";
+import { hudCspHeader, renderHudHtml } from "./hud.ts";
 import { type AudioLease, LeaseManager, type LeaseSurface } from "./lease.ts";
 import { voicePlugin } from "./plugin.ts";
 import {
@@ -135,6 +136,52 @@ function configuredHudToken(): string | null {
 	return cfgTok || null;
 }
 
+function hudCookieSecret(hudTok: string): Buffer {
+	return createHash("sha256").update(`bottle.voice.hud:${hudTok}`).digest();
+}
+
+function readRawCookieValue(request: HttpRequest, cookieName: string): string | null {
+	const header = request.headers.get("cookie") ?? "";
+	if (!header) return null;
+	for (const part of header.split(";")) {
+		const eq = part.indexOf("=");
+		if (eq < 0) continue;
+		if (part.slice(0, eq).trim() !== cookieName) continue;
+		const val = part.slice(eq + 1).trim();
+		try {
+			return decodeURIComponent(val);
+		} catch {
+			return val;
+		}
+	}
+	return null;
+}
+
+function buildHudSetCookie(request: HttpRequest, hudTok: string): string {
+	const signed = cookie(HUD_COOKIE_NAME, hudTok, {
+		secret: hudCookieSecret(hudTok),
+		request,
+		sameSite: "Lax",
+		maxAge: 365 * 24 * 60 * 60,
+	});
+	// When proxied over HTTPS (e.g. Tailscale Serve -> 127.0.0.1), ensure Secure attribute matches HTTPS
+	const isHttps =
+		request.origin.startsWith("https://") ||
+		request.headers.get("x-forwarded-proto")?.toLowerCase() === "https";
+	if (isHttps && !signed.includes("; Secure")) {
+		return `${signed}; Secure`;
+	}
+	return signed;
+}
+
+/**
+ * Authenticates HUD API & WebSocket requests via any of:
+ * 1. Pi Roam's built-in `SignIns` authenticator (`ctx.principal?.kind === "person"` via `Authorization: Bearer <pi.sign-in>`
+ *    on HTTP or `pi.token.<pi.sign-in>` WebSocket subprotocol).
+ * 2. Configured `hudToken` (`BOTTLE_HUD_TOKEN` / `voices.json.hudToken`) via `?token=...`, `Authorization: Bearer ...`,
+ *    Chord HMAC-signed `bottle_hud_token` cookie, or legacy raw `bottle_hud_token` cookie.
+ * 3. Direct unproxied loopback (`127.0.0.1` / `::1` with no `x-forwarded-for`).
+ */
 function authorizeHudRequest(
 	request: HttpRequest,
 	ctx: Ctx,
@@ -144,21 +191,28 @@ function authorizeHudRequest(
 	}
 	const hudTok = configuredHudToken();
 	if (hudTok) {
+		const secret = hudCookieSecret(hudTok);
 		const queryTok = request.query.get("token")?.trim() ?? "";
 		if (queryTok && safeTokenMatch(hudTok, queryTok)) {
-			const secureAttr = request.origin.startsWith("https://") ? "; Secure" : "";
 			return {
 				authorized: true,
-				setCookie: `${HUD_COOKIE_NAME}=${encodeURIComponent(queryTok)}; Path=/bottle; HttpOnly; SameSite=Lax${secureAttr}`,
+				setCookie: buildHudSetCookie(request, hudTok),
 			};
 		}
 		const authHeader = request.headers.get("authorization") ?? "";
 		if (authHeader.startsWith("Bearer ") && safeTokenMatch(hudTok, authHeader.slice(7).trim())) {
 			return { authorized: true };
 		}
-		const cookieTok = readCookie(request, HUD_COOKIE_NAME)?.trim() ?? "";
-		if (cookieTok && safeTokenMatch(hudTok, cookieTok)) {
+		const signedCookieTok = readCookie(request, HUD_COOKIE_NAME, secret)?.trim() ?? "";
+		if (signedCookieTok && safeTokenMatch(hudTok, signedCookieTok)) {
 			return { authorized: true };
+		}
+		const rawCookieTok = readRawCookieValue(request, HUD_COOKIE_NAME)?.trim() ?? "";
+		if (rawCookieTok && safeTokenMatch(hudTok, rawCookieTok)) {
+			return {
+				authorized: true,
+				setCookie: buildHudSetCookie(request, hudTok),
+			};
 		}
 	}
 	if (!request.headers.get("x-forwarded-for")) {
@@ -580,16 +634,12 @@ export default defineFacet((host) => {
 					public: true,
 					page: true,
 					handler: async (request, ctx): Promise<HttpResponse> => {
+						// Static zero-data HTML shell (matching Pi Roam's `GET /` SPA shell): Pi Roam stores browser sign-ins
+						// in `localStorage["pi.sign-in"]` (no sign-in cookies), so serving the shell lets already-signed-in
+						// Pi Roam tabs authenticate immediately via `Authorization: Bearer <pi.sign-in>`, while `?token=`
+						// also mints a signed HttpOnly cookie for Home Screen PWAs. All `/bottle/voice/api/*` & WS routes enforce auth.
 						const auth = authorizeHudRequest(request, ctx);
 						const csp = hudCspHeader(request.nonce, request.origin);
-						if (!auth.authorized) {
-							return {
-								kind: "html",
-								status: 401,
-								headers: { "Content-Security-Policy": csp },
-								body: renderHudUnauthorizedHtml(request.nonce),
-							};
-						}
 						return {
 							kind: "html",
 							status: 200,
@@ -671,6 +721,10 @@ export default defineFacet((host) => {
 						if (action === "release") {
 							const released = leaseManager.release(clientId);
 							return { kind: "json", value: { ok: true, released, lease: leaseManager.getLease() } };
+						}
+						if (action === "grace") {
+							const lease = leaseManager.grace(clientId);
+							return { kind: "json", value: { ok: true, lease } };
 						}
 						if (action === "heartbeat") {
 							const lease = leaseManager.heartbeat(clientId);

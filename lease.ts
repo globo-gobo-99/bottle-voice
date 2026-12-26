@@ -65,7 +65,7 @@ export type RoutePlayResult = {
 export function detectDeviceLabel(userAgent: string, maxTouchPoints = 0): string {
 	const ua = userAgent || "";
 	if (/iPhone/i.test(ua)) return "iPhone";
-	if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && maxTouchPoints > 1)) return "iPad";
+	if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && maxTouchPoints >= 1)) return "iPad";
 	if (/Android/i.test(ua)) return "Android";
 	if (/Macintosh|Mac OS X/i.test(ua)) return "Mac";
 	if (/Windows/i.test(ua)) return "Windows";
@@ -174,7 +174,25 @@ export class LeaseManager {
 	}
 
 	/**
-	 * Releases the lease ONLY if held by `clientId` (e.g. `pagehide` beacon or explicit release).
+	 * Shortens the active lease TTL to `graceMs` (default 15s) on `pagehide` so a page reload
+	 * seamlessly keeps and re-heartbeats its lease while a genuinely closed tab expires quickly.
+	 */
+	grace(clientId: string, graceMs = 15_000, now = Date.now()): AudioLease | null {
+		const current = this.getLease(now);
+		if (!current || current.clientId !== clientId.trim()) {
+			return current;
+		}
+		const cappedExpiry = Math.min(current.expiresAt, now + Math.max(2_000, graceMs));
+		const updated: AudioLease = {
+			...current,
+			expiresAt: cappedExpiry,
+		};
+		this.active = updated;
+		return updated;
+	}
+
+	/**
+	 * Releases the lease ONLY if held by `clientId` (explicit Release button).
 	 */
 	release(clientId: string, now = Date.now()): boolean {
 		const current = this.getLease(now);

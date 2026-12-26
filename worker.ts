@@ -97,12 +97,14 @@ export default defineFacet((host) => {
 					const conv = await opened.durable.conversation(id, ctx);
 					if (!conv) return { conversation: String(key), entries: [] };
 					const page = await conv.entries({}, Math.min(80, limit ?? 24), undefined, ctx);
-					const entries: JsonValue[] = [];
+					const rawEntries: { id: number; role: string; text: string; ts?: number }[] = [];
 					for (const item of page.items) {
-						const projected = projectHudEntry(item);
-						if (projected) entries.push(projected);
+						const projected = projectHudEntry(item) as { id: number; role: string; text: string; ts?: number } | null;
+						if (projected) rawEntries.push(projected);
 					}
-					return { conversation: String(key), entries };
+					// `conv.entries` returns newest-first; sort chronologically (oldest -> newest) for Chat feed & auto-speak
+					rawEntries.sort((a, b) => a.id - b.id);
+					return { conversation: String(key), entries: rawEntries as unknown as JsonValue[] };
 				},
 			};
 		},

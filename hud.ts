@@ -266,6 +266,21 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
     padding: 7px 11px; border-radius: 10px; background: rgba(251, 113, 133, 0.16);
     border: 1px solid rgba(251, 113, 133, 0.4); color: #fecdd3; font-size: 12px;
   }
+  .auth-modal {
+    position: fixed; inset: 0; background: rgba(7, 10, 16, 0.86); backdrop-filter: blur(6px);
+    display: grid; place-items: center; padding: 20px; z-index: 50;
+  }
+  .auth-card {
+    max-width: 370px; width: 100%; padding: 20px; border-radius: 18px;
+    background: #111927; border: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px;
+  }
+  .auth-card h2 { margin: 0; font-size: 17px; }
+  .auth-card p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.45; }
+  .auth-row { display: flex; gap: 8px; }
+  .auth-row input {
+    flex: 1; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border);
+    background: rgba(0,0,0,0.35); color: var(--fg); font-size: 14px; outline: none;
+  }
 </style>
 </head>
 <body>
@@ -325,7 +340,7 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
     <button type="button" id="btnPlayPause" class="btn btn-accent" disabled>▶ Play</button>
     <button type="button" id="btnSeekFwd" class="btn" disabled>+5s</button>
     <button type="button" id="btnReplay" class="btn" disabled title="Replay last clip">🔁</button>
-    <button type="button" id="btnStop" class="btn btn-warn" hidden>⚡ Stop</button>
+    <button type="button" id="btnStop" class="btn btn-warn" title="Interrupt active speech across devices">⚡ Stop</button>
   </section>
 
   <!-- Radio View -->
@@ -347,6 +362,19 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
   </section>
 
   <div id="errorBanner" class="error-banner" hidden></div>
+
+  <!-- Clean in-page Unlock modal when opened remotely without Pi Roam sign-in or ?token= -->
+  <div id="authModal" class="auth-modal" hidden>
+    <div class="auth-card">
+      <h2>🎧 Unlock Bottle HUD</h2>
+      <p>Sign in to Pi Roam in this browser, or enter your configured HUD access token.</p>
+      <div class="auth-row">
+        <input type="password" id="authTokenInput" placeholder="HUD access token" autocomplete="current-password" />
+        <button type="button" id="btnAuthSubmit" class="btn btn-accent">Unlock</button>
+      </div>
+      <a href="/" class="btn" style="justify-content:center;">Open Pi Roam Sign-In</a>
+    </div>
+  </div>
 </div>
 
 <script nonce="${nonce}">
@@ -356,14 +384,44 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
   const AUTO_KEY = "bottle.voice.autoSpeak";
   const SPEAKER_KEY = "bottle.voice.selectedSpeaker";
   const SESSION_KEY = "bottle.voice.hud.session";
+  const HUD_TOKEN_STORAGE_KEY = "bottle.voice.hudToken";
+  const PI_SIGN_IN_STORAGE_KEY = "pi.sign-in";
+
+  function initAuthTokens() {
+    let hudTok = "";
+    let piTok = "";
+    try {
+      const params = new URLSearchParams(location.search);
+      const qTok = (params.get("token") || "").trim();
+      if (qTok) {
+        hudTok = qTok;
+        try { localStorage.setItem(HUD_TOKEN_STORAGE_KEY, qTok); } catch {}
+        params.delete("token");
+        const rest = params.toString();
+        const cleanUrl = location.pathname + (rest ? "?" + rest : "") + location.hash;
+        try { history.replaceState(null, "", cleanUrl); } catch {}
+      } else {
+        hudTok = (localStorage.getItem(HUD_TOKEN_STORAGE_KEY) || "").trim();
+      }
+      piTok = (localStorage.getItem(PI_SIGN_IN_STORAGE_KEY) || sessionStorage.getItem("pi-roam.page-sign-in") || "").trim();
+    } catch {}
+    return { hudToken: hudTok, piSignIn: piTok };
+  }
+
+  const authState = initAuthTokens();
+
+  function activeBearerToken() {
+    return authState.hudToken || authState.piSignIn || "";
+  }
 
   function getClientId() {
     try {
-      let id = sessionStorage.getItem(CLIENT_ID_KEY);
+      let id = sessionStorage.getItem(CLIENT_ID_KEY) || localStorage.getItem(CLIENT_ID_KEY);
       if (!id) {
         id = "hud-" + Math.random().toString(36).slice(2, 10) + "-" + Date.now().toString(36);
-        sessionStorage.setItem(CLIENT_ID_KEY, id);
       }
+      sessionStorage.setItem(CLIENT_ID_KEY, id);
+      localStorage.setItem(CLIENT_ID_KEY, id);
       return id;
     } catch {
       return "hud-" + Math.random().toString(36).slice(2, 10);
@@ -374,7 +432,7 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
     const ua = navigator.userAgent || "";
     const tp = navigator.maxTouchPoints || 0;
     if (/iPhone/i.test(ua)) return "iPhone";
-    if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && tp > 1)) return "iPad";
+    if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && tp >= 1)) return "iPad";
     if (/Android/i.test(ua)) return "Android";
     if (/Macintosh|Mac OS X/i.test(ua)) return "Mac";
     if (/Windows/i.test(ua)) return "Windows";
@@ -466,6 +524,9 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
     btnChatMic: document.getElementById("btnChatMic"),
     btnChatSend: document.getElementById("btnChatSend"),
     errorBanner: document.getElementById("errorBanner"),
+    authModal: document.getElementById("authModal"),
+    authTokenInput: document.getElementById("authTokenInput"),
+    btnAuthSubmit: document.getElementById("btnAuthSubmit"),
   };
 
   function showError(msg) {
@@ -485,16 +546,37 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
     return m + ":" + (r < 10 ? "0" : "") + r;
   }
 
+  function authHeaders(extra) {
+    const tok = activeBearerToken();
+    return {
+      ...(tok ? { Authorization: "Bearer " + tok } : {}),
+      ...(extra || {}),
+    };
+  }
+
   async function apiJson(path, opts) {
     const res = await fetch(path, {
       credentials: "same-origin",
       ...opts,
-      headers: {
+      headers: authHeaders({
         "Content-Type": "application/json",
         ...(opts && opts.headers ? opts.headers : {}),
-      },
+      }),
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      // If stored hudToken failed while piSignIn exists, fall back once to piSignIn
+      if (authState.hudToken && authState.piSignIn) {
+        authState.hudToken = "";
+        try { localStorage.removeItem(HUD_TOKEN_STORAGE_KEY); } catch {}
+        return apiJson(path, opts);
+      }
+      els.authModal.hidden = false;
+      const err = new Error("Authentication required");
+      err.isAuthError = true;
+      throw err;
+    }
+    els.authModal.hidden = true;
     if (!res.ok) {
       throw new Error(data.message || data.error || ("HTTP " + res.status));
     }
@@ -561,7 +643,13 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
     els.btnPlayPause.disabled = !active && !state.lastItem;
     els.btnPlayPause.textContent = active && !sharedAudio.paused ? "⏸ Pause" : "▶ Play";
     els.btnReplay.disabled = !state.lastItem;
-    els.btnStop.hidden = !active && state.queue.length === 0;
+    els.btnStop.className = active || state.queue.length > 0 ? "btn btn-warn" : "btn";
+
+    if (!active && els.captionText.classList.contains("idle") && els.captionText.textContent.startsWith("Standby")) {
+      els.captionText.textContent = isLeaseMine()
+        ? "Standby — ready for incoming audio or tap Talk below."
+        : "Standby — tap Claim or Talk below.";
+    }
   }
 
   async function claimLeaseExplicit() {
@@ -587,7 +675,7 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
     fetch("/bottle/voice/api/caption", {
       method: "POST",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(
         clear
           ? { clear: true, session: state.selectedSession || undefined }
@@ -1108,11 +1196,28 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
     }
   });
 
-  // Release lease cleanly when tab closes / navigates away
+  // Shorten TTL to 15s grace window on unload so page reloads keep their lease seamlessly while closed tabs expire fast
   window.addEventListener("pagehide", () => {
     if (isLeaseMine() && navigator.sendBeacon) {
-      const blob = new Blob([JSON.stringify({ action: "release", clientId: myClientId })], { type: "application/json" });
-      navigator.sendBeacon("/bottle/voice/api/lease", blob);
+      const qs = authState.hudToken ? ("?token=" + encodeURIComponent(authState.hudToken)) : "";
+      const blob = new Blob([JSON.stringify({ action: "grace", clientId: myClientId })], { type: "application/json" });
+      navigator.sendBeacon("/bottle/voice/api/lease" + qs, blob);
+    }
+  });
+
+  // Unlock modal submission
+  els.btnAuthSubmit.addEventListener("click", () => {
+    const entered = (els.authTokenInput.value || "").trim();
+    if (!entered) return;
+    authState.hudToken = entered;
+    try { localStorage.setItem(HUD_TOKEN_STORAGE_KEY, entered); } catch {}
+    showError("");
+    void bootstrap();
+  });
+  els.authTokenInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      els.btnAuthSubmit.click();
     }
   });
 
@@ -1130,9 +1235,17 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
 
   // Live WebSocket for instant lease changes, remote 🔊 plays, bot speech & universal barge-in
   let lastHandledSeq = 0;
+  let activeWs = null;
   function connectWs() {
+    if (activeWs && (activeWs.readyState === 0 || activeWs.readyState === 1)) return;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(proto + "//" + location.host + "/bottle/voice/ws");
+    const qs = authState.hudToken ? ("?token=" + encodeURIComponent(authState.hudToken)) : "";
+    const wsUrl = proto + "//" + location.host + "/bottle/voice/ws" + qs;
+    const protocols = (!authState.hudToken && authState.piSignIn)
+      ? ["bottle.voice.v1", "pi.token." + authState.piSignIn]
+      : undefined;
+    const ws = protocols ? new WebSocket(wsUrl, protocols) : new WebSocket(wsUrl);
+    activeWs = ws;
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
@@ -1167,17 +1280,31 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
         }
       } catch {}
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      activeWs = null;
+      if (ev.code === 4401) return;
       setTimeout(connectWs, 2000);
     };
   }
 
+  let pollIntervalId = null;
   async function bootstrap() {
     try {
       const data = await apiJson("/bottle/voice/api/bootstrap", { method: "GET" });
+      showError("");
       state.speakers = Array.isArray(data.speakers) ? data.speakers : [];
       state.defaultSpeaker = data.defaultSpeaker || "default";
       state.lease = data.lease || null;
+      // If we already hold the active lease across a page reload, immediately refresh full 90s TTL
+      if (isLeaseMine()) {
+        void apiJson("/bottle/voice/api/lease", {
+          method: "POST",
+          body: JSON.stringify({ action: "heartbeat", clientId: myClientId }),
+        }).then((d) => {
+          state.lease = d.lease || state.lease;
+          renderChrome();
+        }).catch(() => {});
+      }
       state.vibeAvailable = Boolean(data.vibeAvailable);
       if (!state.autoInitDone && data.autoSpeak === true) {
         state.autoSpeak = true;
@@ -1208,12 +1335,16 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
       void refreshHistory();
       void refreshBuddyStage();
       connectWs();
-      setInterval(() => {
-        void refreshHistory();
-        if (state.buddyAvailable) void refreshBuddyStage();
-      }, 3000);
+      if (!pollIntervalId) {
+        pollIntervalId = setInterval(() => {
+          void refreshHistory();
+          if (state.buddyAvailable) void refreshBuddyStage();
+        }, 3000);
+      }
     } catch (err) {
-      showError(String(err.message || err));
+      if (!err || !err.isAuthError) {
+        showError(String((err && err.message) || err));
+      }
     }
   }
 

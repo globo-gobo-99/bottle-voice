@@ -27,6 +27,22 @@ describe("LeaseManager (Explicit Single-Speaker Audio Lease)", () => {
 		assert.equal(expired, null);
 	});
 
+	it("preserves lease across page reload via grace() + immediate heartbeat()", () => {
+		const mgr = new LeaseManager();
+		const t0 = 5_000_000;
+		mgr.claim({ clientId: "hud-ipad", device: "iPad", surface: "hud" }, t0);
+
+		// pagehide during reload shortens TTL to 15s grace instead of wiping lease
+		const graced = mgr.grace("hud-ipad", 15_000, t0 + 2_000);
+		assert.equal(graced?.clientId, "hud-ipad");
+		assert.equal(graced?.expiresAt, t0 + 17_000);
+
+		// Reloaded page boots 300ms later and heartbeats back to full 90s TTL
+		const restored = mgr.heartbeat("hud-ipad", t0 + 2_300);
+		assert.equal(restored?.clientId, "hud-ipad");
+		assert.equal(restored?.expiresAt, t0 + 2_300 + DEFAULT_LEASE_TTL_MS);
+	});
+
 	it("never passively steals an active or unclaimed lease via heartbeat or wrong-client release", () => {
 		const mgr = new LeaseManager();
 		const t0 = 2_000_000;

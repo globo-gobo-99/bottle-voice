@@ -92,28 +92,63 @@ export function profilesPath(env: NodeJS.ProcessEnv = process.env): string {
 	return join(homedir(), ".config", "bottle", "voices.json");
 }
 
+export function extractSecretFromText(rawText: string, keyHints?: readonly string[]): string | null {
+	const raw = rawText.trim();
+	if (!raw) return null;
+
+	if (keyHints && keyHints.length > 0) {
+		// 1. Check TOML table sections such as `[tokens.voice-bridge]` or `[voice-bridge]` containing `token = "..."`
+		for (const hint of keyHints) {
+			const escaped = hint.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const sectionRe = new RegExp(
+				`^\\s*\\[(?:tokens\\.)?["']?${escaped}["']?\\]\\s*$([\\s\\S]*?)(?=^\\s*\\[|\\z)`,
+				"mi",
+			);
+			// Note: JS RegExp doesn't support \z; split from matching section header to next `^[` header
+			const headerRe = new RegExp(`^\\s*\\[(?:tokens\\.)?["']?${escaped}["']?\\]\\s*$`, "mi");
+			const hm = headerRe.exec(raw);
+			if (hm) {
+				const afterHeader = raw.slice(hm.index + hm[0].length);
+				const nextSection = afterHeader.search(/^\s*\[/m);
+				const block = nextSection >= 0 ? afterHeader.slice(0, nextSection) : afterHeader;
+				const enabledMatch = block.match(/^\s*enabled\s*=\s*(true|false)\b/mi);
+				if (enabledMatch?.[1]?.toLowerCase() !== "false") {
+					const tokMatch = block.match(/^\s*token\s*=\s*["']([^"'\r\n]+)["']/mi);
+					if (tokMatch?.[1]?.trim()) return tokMatch[1].trim();
+				}
+			}
+			void sectionRe;
+		}
+
+		// 2. Check flat TOML / .env `key = "value"` entries
+		for (const hint of keyHints) {
+			const escaped = hint.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const kvRe = new RegExp(`^\\s*["']?${escaped}["']?\\s*=\\s*["']?([^"'\\r\\n#]+)["']?`, "mi");
+			const m = raw.match(kvRe);
+			if (m?.[1]?.trim()) return m[1].trim();
+		}
+	}
+
+	// 3. Plain single-line secret file (must not look like TOML/INI `[section]`, JSON `{...}`, or `k=v`)
+	const nonCommentLines = raw
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter((l) => l.length > 0 && !l.startsWith("#"));
+	if (nonCommentLines.length === 1) {
+		const single = nonCommentLines[0]!;
+		if (!single.startsWith("[") && !single.startsWith("{") && !single.includes("=") && !/\s/.test(single)) {
+			return single;
+		}
+	}
+	return null;
+}
+
 function readSecretFromFile(filePath: string | undefined, keyHints?: readonly string[]): string | null {
 	if (!filePath?.trim()) return null;
 	try {
 		const resolved = expandHomePath(filePath);
 		if (!existsSync(resolved)) return null;
-		const raw = readFileSync(resolved, "utf8").trim();
-		if (!raw) return null;
-		// Support TOML/env key=value files when keyHints match, or plain single-line secret files
-		if (keyHints && keyHints.length > 0) {
-			for (const hint of keyHints) {
-				const escaped = hint.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-				const re = new RegExp(`^\\s*["']?${escaped}["']?\\s*=\\s*["']?([^"'\\r\\n#]+)["']?`, "mi");
-				const m = raw.match(re);
-				if (m?.[1]?.trim()) return m[1].trim();
-			}
-		}
-		const firstLine = raw
-			.split(/\r?\n/)
-			.map((l) => l.trim())
-			.find((l) => l.length > 0 && !l.startsWith("#"));
-		if (firstLine && !firstLine.includes("=")) return firstLine;
-		return null;
+		return extractSecretFromText(readFileSync(resolved, "utf8"), keyHints);
 	} catch {
 		return null;
 	}

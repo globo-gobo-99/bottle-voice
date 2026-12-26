@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
 	defaultVoiceConfig,
+	extractSecretFromText,
 	parseGlossaryTerms,
 	selectVoiceProvider,
 	synthesizeToClipStream,
@@ -164,7 +165,6 @@ describe("providers.ts", () => {
 		});
 		assert.equal(providerKind, "elevenlabs");
 
-		// Drain progressive stream until EOF
 		const received: number[] = [];
 		let offset = 0;
 		while (true) {
@@ -241,5 +241,26 @@ describe("providers.ts", () => {
 			"https://api.openai.com/v1/audio/speech",
 			"https://api.openai.com/v1/audio/transcriptions",
 		]);
+	});
+
+	it("extracts tokens from TOML [tokens.<name>] sections, flat key=value files, and single-line key files", () => {
+		const toml = [
+			"[auth]",
+			"allow_loopback = true",
+			"",
+			"[tokens.other-client]",
+			'token = "wrong-token"',
+			"enabled = true",
+			"",
+			"[tokens.voice-bridge]",
+			'token = "bridge-test-placeholder"',
+			"enabled = true",
+		].join("\n");
+		assert.equal(
+			extractSecretFromText(toml, ["voice-bridge", "local-cli"]),
+			"bridge-test-placeholder",
+		);
+		assert.equal(extractSecretFromText("[unmatched-section]\nfoo = 1", ["voice-bridge"]), null);
+		assert.equal(extractSecretFromText("# comment\nraw-single-line-placeholder\n"), "raw-single-line-placeholder");
 	});
 });

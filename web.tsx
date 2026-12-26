@@ -105,7 +105,7 @@ function ensurePagehideReleaseHook(): void {
 	window.addEventListener("pagehide", () => {
 		if (activeLease?.clientId === MY_CLIENT_ID && typeof navigator !== "undefined" && navigator.sendBeacon) {
 			const payload = new Blob(
-				[JSON.stringify({ action: "release", clientId: MY_CLIENT_ID })],
+				[JSON.stringify({ action: "grace", clientId: MY_CLIENT_ID })],
 				{ type: "application/json" },
 			);
 			navigator.sendBeacon("/bottle/voice/api/lease", payload);
