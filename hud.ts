@@ -921,20 +921,30 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mime = (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported("audio/webm;codecs=opus"))
-        ? "audio/webm;codecs=opus"
-        : (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported("audio/mp4"))
-          ? "audio/mp4"
+      try {
+        if (navigator.audioSession && navigator.audioSession.type !== "play-and-record") {
+          navigator.audioSession.type = "play-and-record";
+        }
+      } catch (_) {}
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const mime = (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported("audio/mp4"))
+        ? "audio/mp4"
+        : (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported("audio/webm;codecs=opus"))
+          ? "audio/webm;codecs=opus"
           : "";
       const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
       recChunks = [];
       state.recordingTarget = mode;
       rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) recChunks.push(ev.data); };
       rec.onstop = () => {
-        for (const tr of stream.getTracks()) tr.stop();
-        const finalMime = rec.mimeType || mime || "audio/webm";
+        const finalMime = rec.mimeType || mime || "audio/mp4";
         const blob = new Blob(recChunks, { type: finalMime });
+        for (const tr of stream.getTracks()) tr.stop();
+        try {
+          if (navigator.audioSession) navigator.audioSession.type = "playback";
+        } catch (_) {}
         const reader = new FileReader();
         reader.onloadend = async () => {
           try {
@@ -972,7 +982,7 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
         reader.readAsDataURL(blob);
       };
       mediaRecorder = rec;
-      rec.start();
+      rec.start(250);
       state.recording = true;
       els.btnRadioPtt.classList.add("recording");
       els.pttMainLabel.textContent = "⏹ TAP TO SEND";
@@ -1347,6 +1357,30 @@ export function renderHudHtml(args: { nonce: string; title?: string }): string {
       }
     }
   }
+
+  // Wake-up resync after mobile sleep/background (NEVER steals lease; only reconnects WS + refreshes history)
+  function handleWakeResync() {
+    if (document.visibilityState === "hidden") return;
+    if (!activeWs || activeWs.readyState !== 1) {
+      try { if (activeWs) activeWs.close(); } catch {}
+      activeWs = null;
+      connectWs();
+    }
+    void refreshHistory();
+    if (state.buddyAvailable) void refreshBuddyStage();
+    if (isLeaseMine()) {
+      void apiJson("/bottle/voice/api/lease", {
+        method: "POST",
+        body: JSON.stringify({ action: "heartbeat", clientId: myClientId }),
+      }).then((d) => {
+        state.lease = d.lease || state.lease;
+        renderChrome();
+      }).catch(() => {});
+    }
+  }
+  document.addEventListener("visibilitychange", handleWakeResync);
+  window.addEventListener("pageshow", handleWakeResync);
+  window.addEventListener("online", handleWakeResync);
 
   renderChrome();
   void bootstrap();
