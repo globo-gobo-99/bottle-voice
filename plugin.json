@@ -1,7 +1,7 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "bottle.voice",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"title": "Bottle-Voice",
-	"description": "STT dictation and ElevenLabs TTS playback wired through a local voice bridge."
+	"description": "Standalone ElevenLabs/OpenAI low-latency voice plugin with single-speaker audio lease, remote play routing, and /bottle/hud Pocket HUD."
 }
